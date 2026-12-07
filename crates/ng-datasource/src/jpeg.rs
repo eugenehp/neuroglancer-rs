@@ -805,7 +805,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
     if n == 3 {
         // `_convertYccToRgb`; the `Uint8Array` store truncates.
         let clamp = |a: f64| if a <= 0.0 { 0 } else if a >= 255.0 { 255 } else { a as u8 };
-        for px in out.chunks_exact_mut(3) {
+        for px in out.as_chunks_mut::<3>().0.iter_mut() {
             let (y, cb, cr) = (px[0] as f64, px[1] as f64, px[2] as f64);
             px[0] = clamp(y - 179.456 + 1.402 * cr);
             px[1] = clamp(y + 135.459 - 0.344 * cb - 0.714 * cr);

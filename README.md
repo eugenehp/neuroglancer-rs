@@ -83,13 +83,16 @@ Page options:
 |---|---|
 | `?ui=0` | The panels alone, without neuroglancer's UI (its `showUIControls` off). |
 | `?workers=0` | Decode chunks on the page instead of in Web Workers. |
-| `?cache=1` | Keep downloads in the browser's Cache Storage, so a dataset seen before loads without the network (HTTPS or localhost only). |
+| `?cache=0` | Do not keep downloads in the browser's Cache Storage. Otherwise a dataset seen before loads its chunks without the network (HTTPS or localhost only); metadata is always read from the server, but chunks changed on the server since are shown as cached |
 | `?credits=0` | Without the port's credits (the footer, and the About section in Settings). |
 | `?domtext=0` / `?domtext=1` | UI text all on the canvas / all as DOM (default: translucent text as DOM, as Chrome draws a page's). |
 
 WebGPU needs a secure context, so over plain HTTP from another machine the
 browser falls back to WebGL2. Data must be served with CORS, as for
 neuroglancer (public buckets are).
+
+The module uses WebAssembly SIMD, so the browser must have it (Chrome 91,
+Firefox 89, Safari 16.4 or later, and every browser with WebGPU).
 
 ### Natively
 
@@ -232,26 +235,50 @@ panel needs and shows each one as soon as it arrives.
 - **Priorities.** Within a panel, finer scales load first, and within a
   scale the chunks nearer the centre. Coarser scales fill the gaps
   meanwhile; this is neuroglancer's ordering. At most 100 downloads are in
-  flight (`concurrentDownloads`). Decoded chunks are kept up to
-  `systemMemoryLimit` (2 GB), least recently used dropped first.
+  flight (`concurrentDownloads`), fewer while the server pushes back (429,
+  5xx). Decoded chunks are kept up to `systemMemoryLimit` (2 GB), least
+  recently used dropped first.
 - **Prefetch.** While the position moves, the viewer estimates its velocity
   and loads the chunks likely needed within two seconds, after every visible
   chunk. This is neuroglancer's `VelocityEstimator` and
   `getPrefetchChunkOffsets`; the `prefetch` setting turns it off.
-- **Sharded data.** A minishard index is read once, however many chunks share
-  it, and kept (up to 8192 indexes).
+- **Sharded data.** A shard's index is read whole, once, for all its
+  minishards (up to 64 KB of it; larger ones are read by the entry). A
+  minishard index is read once, however many chunks share it, and kept (up
+  to 8192 indexes). So is a Zarr shard's index.
+- **Requests.** Ranges of a file read at the same time and stored side by
+  side go as one request, up to 1 MB: a sharded view's chunks often are.
+  Prefetched chunks' requests are marked low priority.
+- **Uploads.** A frame spends about 4 ms on GPU uploads, and at least one
+  chunk: chunks arriving together do not stall it, and coarser data shows
+  through until their turn. 8 and 16-bit data stays that size on the GPU,
+  and segmentation stays compressed: `compressed_segmentation` chunks as they
+  come, raw `uint32`/`uint64` ones encoded as neuroglancer transcodes them,
+  decoded per pixel in the shader (a fifth to a twentieth of the upload).
+  `gpuMemoryLimit` bounds the chunk textures, least recently used dropped first.
 - **In parallel.**
-  - In the browser, JPEG, PNG and compressed-segmentation chunks decode in
-    Web Workers (one per core, up to 8) running the same wasm module.
-  - Natively, downloads wait on their own I/O threads through one keep-alive
-    HTTP client, while a thread pool decodes.
-- **Caching across sessions**, opt-in (neuroglancer keeps no such cache):
-  - natively, a disk cache: `--cache <dir>` or `NG_CACHE_DIR`, 10 GB, oldest
-    dropped first;
-  - in the browser, Cache Storage: `?cache=1`.
+  - In the browser, JPEG, PNG, compressed-segmentation, Zarr and N5 chunks
+    and Draco meshes decode in Web Workers (one per core, up to 8) running
+    the same wasm module.
+  - Natively, downloads wait on their own I/O threads, over HTTP/2 where the
+    server offers it: 32 connections, each carrying many requests at once
+    (`NG_HTTP=1` for HTTP/1.1 with a keep-alive connection per request),
+    while a thread pool decodes. A download dropped while it queued is never
+    sent.
+- **Failures.** A server pushing back (429, 500, 502, 503, 504) is asked again
+  after its `Retry-After`, else after a jittered wait of 0.5 s doubling to
+  8 s, up to 6 times; a lost connection, twice. Natively a server gone quiet
+  times out. A chunk whose read still fails is queued twice more, then shown
+  as failed, and tried again if still wanted 30 s later, so a hole heals
+  without a reload.
+- **Caching across sessions** (neuroglancer keeps no such cache):
+  - natively, opt-in, a disk cache: `--cache <dir>` or `NG_CACHE_DIR`, 10 GB,
+    least recently used dropped first;
+  - in the browser, Cache Storage, on unless `?cache=0`. Metadata (`info`,
+    `zarr.json`, …) is always read from the server.
 
-  "Not found" answers are never cached. Data changed on the server since it
-  was cached is shown as cached.
+  "Not found" answers are never cached. Chunks changed on the server since
+  they were cached are shown as cached.
 
 For a sense of scale, the hemibrain 4-panel view (sharded JPEG and
 segmentation over the network) is ready in:
@@ -315,6 +342,19 @@ if frame.animate { request_redraw(); }
 `crates/neuroglancer/tests/engine.rs` drives the engine headless, as a
 downstream crate would, and checks that its frames are byte-identical to the
 viewer's own.
+
+### Cargo features
+
+`neuroglancer`'s features, all on by default (`ng-native` and `ng-web` pass
+them on):
+
+| Feature | What it does | Off |
+|---|---|---|
+| `compressed-segmentation` | Segmentation stays compressed segmentation on the GPU, decoded per pixel by the shader as neuroglancer does; raw `uint32`/`uint64` chunks are transcoded to it, in the decode workers in a browser. A fifth to a twentieth of the upload and GPU memory. | Decoded on load and uploaded whole. |
+| `http2` | Native reads over HTTP/2 where the server offers it (`NG_HTTP=1` for HTTP/1.1 at run time). | HTTP/1.1 only, without hyper or reqwest to build. A browser negotiates HTTP/2 itself either way. |
+
+For example `cargo run -p ng-native --no-default-features --features http2`,
+or `neuroglancer = { …, default-features = false, features = ["winit"] }`.
 
 ### Scene mode: volumes inside another renderer's 3D scene
 
@@ -408,7 +448,7 @@ when placing data in someone else's scene.
 ```
 ng-core ─────────────┐   coordinate spaces, navigation, viewer state, segment colours
 ng-kvstore ──────────┤   file, HTTP, GCS, S3, zip/gzip; disk and browser caches
-ng-datasource ───────┤   precomputed, Zarr, N5, NIfTI, Deep Zoom; decoding (on exg)
+ng-datasource ───────┤   precomputed, Zarr, N5, NIfTI, Deep Zoom; decoding
 ng-chunk ────────────┤   the chunk queue: priorities, budgets, executors
 ng-render ───────────┤   GPU passes on threers' device: slices, meshes, skeletons,
                      │   annotations, volume rendering, user shaders (GLSL → WGSL)
@@ -424,8 +464,8 @@ ng-native, ng-web        the desktop and browser apps
   scene holding the slices, meshes, skeletons and annotations, with
   order-independent transparency.
 - **Decoding** is partly this repository's (JPEG, compressed segmentation,
-  sharding, N5) and partly [exg](https://github.com/eugenehp/exg)'s
-  (`exg-nifti`, and `exg-zarr`'s codecs).
+  sharding, N5) and partly the bigneuro crates beside it (`nifti-formats`
+  for NIfTI headers, `zarr-codec` for Zarr's codecs).
 - **Threads.**
   - Natively, a thread pool polls the chunk tasks while I/O threads wait on
     the network. The render thread only takes in finished chunks.
@@ -482,7 +522,7 @@ builds neuroglancer and serves both viewers and the data.
 ## Development
 
 Requirements:
-- Rust 1.87 or later.
+- Rust 1.88 or later.
 - For the browser: the `wasm32-unknown-unknown` target and the matching
   `wasm-bindgen` CLI.
 - For the tests' data and goldens: a neuroglancer checkout next to this one
@@ -544,5 +584,5 @@ to GitHub Actions.
 at your option. The viewer shows the same credits in its footer and in the
 Settings panel's About section, from the package metadata.
 
-The NIfTI and Zarr decoders it depends on (`exg-nifti`, `exg-zarr`) are
-licensed GPL-3.0-only.
+The NIfTI and Zarr decoders it depends on (`nifti-formats`, `zarr-codec`)
+are MIT OR Apache-2.0 too.

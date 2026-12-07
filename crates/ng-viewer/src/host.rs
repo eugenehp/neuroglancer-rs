@@ -81,6 +81,8 @@ impl Loader {
     pub fn poll(&self, viewer: &mut Viewer) -> bool {
         let Inbox { sources, states } = std::mem::take(&mut *self.inbox.lock().unwrap());
         let mut changed = !sources.is_empty() || !states.is_empty();
+        // a hidden layer's held-back sources, now that it is shown
+        self.load_sources(viewer.take_shown_deferred());
         for state in states {
             match state.and_then(|s| self.restore_state(viewer, &s)) {
                 Ok(()) => {}
@@ -102,6 +104,7 @@ impl Loader {
     /// Every layer's sources loaded (or failed) and nothing downloading
     /// (`viewer.isReady()`).
     pub fn is_ready(viewer: &Viewer) -> bool {
-        viewer.layers().iter().all(|l| l.is_ready()) && !viewer.is_loading()
+        // a layer whose sources are held back until shown is not waited for
+        viewer.layers().iter().all(|l| l.is_ready() || viewer.is_deferred(l.id)) && !viewer.is_loading()
     }
 }

@@ -181,7 +181,7 @@ impl ScaleBarPainter for NativeScaleBarPainter {
         let width = (inner_width + 2.0 * padding) as u32;
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         // Backing: black at 0.3 (77 of 255).
-        for p in rgba.chunks_exact_mut(4) {
+        for p in rgba.as_chunks_mut::<4>().0.iter_mut() {
             p[3] = 77;
         }
         let mut put = |x: i32, y: i32, coverage: f32| {

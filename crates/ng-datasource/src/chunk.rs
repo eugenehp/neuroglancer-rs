@@ -8,12 +8,11 @@
 //! compressed segmentation compressed on the GPU, this decodes it to plain
 //! values.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::decode::DecodeJob;
 use anyhow::{bail, ensure, Context, Result};
-use exg_zarr::codec::{IndexRange, ShardIndex};
+use zarr_codec::{IndexRange, ShardIndex};
 use ng_kvstore::ByteRange;
 
 use crate::model::{ChunkSourceParams, VolumeSource};
@@ -33,6 +32,214 @@ pub struct ChunkData {
     /// compressed segmentation chunk as it came (neuroglancer decodes it in
     /// its shader), and nothing for a chunk never written.
     pub memory_bytes: usize,
+    /// Segmentation kept as compressed segmentation, as neuroglancer keeps it
+    /// and its shader reads it: `data` is then empty. [`read`](Self::read)
+    /// and [`voxels`](Self::voxels) give the values either way.
+    pub compressed: Option<Arc<CompressedSegmentation>>,
+    /// A brick of a volume held whole in memory (a NIfTI), read through in
+    /// place: `data` is then empty, and the brick's bytes are cut out only
+    /// when it is uploaded ([`voxels`](Self::voxels)) — kept as a copy, every
+    /// brick on screen held the volume's voxels a second time (Ha1's
+    /// direction map: 260 MB more).
+    pub view: Option<Arc<VolumeView>>,
+}
+
+/// Where a chunk's voxels are in a volume held whole: the volume (first
+/// dimension fastest), its full size, and the chunk's origin in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeView {
+    pub volume: VolumeBytes,
+    /// where its voxels start in it
+    pub offset: usize,
+    pub full: Vec<usize>,
+    pub at: Vec<usize>,
+    pub bytes_per_voxel: usize,
+}
+
+/// A volume held whole: in this module's memory, or (in a browser) in the
+/// JS heap, where a decode worker left it — a 270 MB direction map then
+/// never enters the module (whose memory only grows), and goes when the
+/// volume does. Bricks are copied out of it as they are uploaded.
+#[derive(Debug, Clone)]
+pub enum VolumeBytes {
+    Memory(Arc<Vec<u8>>),
+    #[cfg(target_arch = "wasm32")]
+    Js(JsBytes),
+}
+
+/// A JS byte array, compared by identity.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone)]
+pub struct JsBytes(pub js_sys::Uint8Array);
+
+#[cfg(target_arch = "wasm32")]
+impl PartialEq for JsBytes {
+    fn eq(&self, other: &Self) -> bool {
+        js_sys::Object::is(&self.0, &other.0)
+    }
+}
+
+impl PartialEq for VolumeBytes {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (VolumeBytes::Memory(a), VolumeBytes::Memory(b)) => Arc::ptr_eq(a, b),
+            #[cfg(target_arch = "wasm32")]
+            (VolumeBytes::Js(a), VolumeBytes::Js(b)) => a == b,
+            #[cfg(target_arch = "wasm32")]
+            _ => false,
+        }
+    }
+}
+
+impl VolumeBytes {
+    pub fn len(&self) -> usize {
+        match self {
+            VolumeBytes::Memory(v) => v.len(),
+            #[cfg(target_arch = "wasm32")]
+            VolumeBytes::Js(j) => j.0.length() as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Bytes `start..start + out.len()` into `out`.
+    fn copy_into(&self, start: usize, out: &mut [u8]) {
+        match self {
+            VolumeBytes::Memory(v) => out.copy_from_slice(&v[start..start + out.len()]),
+            #[cfg(target_arch = "wasm32")]
+            VolumeBytes::Js(j) => j.0.subarray(start as u32, (start + out.len()) as u32).copy_to(out),
+        }
+    }
+}
+
+/// A chunk's compressed segmentation (`compressed_segmentation` encoding):
+/// the words, and what they decode to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressedSegmentation {
+    pub words: Vec<u32>,
+    /// x, y, z, channels.
+    pub size: [u32; 4],
+    pub block: [u32; 3],
+    pub uint64: bool,
+}
+
+impl CompressedSegmentation {
+    /// Words checked to decode within themselves: every block header, its
+    /// value table and its encoded values in range.
+    pub fn new(words: Vec<u32>, size: [u32; 4], block: [u32; 3], uint64: bool) -> Result<Self> {
+        let cs = CompressedSegmentation { words, size, block, uint64 };
+        cs.check()?;
+        Ok(cs)
+    }
+
+    fn check(&self) -> Result<()> {
+        let [sx, sy, sz, channels] = self.size.map(|v| v as usize);
+        let [bx, by, bz] = self.block.map(|v| v as usize);
+        ensure!(bx > 0 && by > 0 && bz > 0, "zero compressed segmentation block size");
+        let n = self.words.len();
+        ensure!(n >= channels, "compressed segmentation shorter than its channel offsets");
+        let blocks = sx.div_ceil(bx) * sy.div_ceil(by) * sz.div_ceil(bz);
+        let per = if self.uint64 { 2 } else { 1 };
+        for c in 0..channels {
+            let base = self.words[c] as usize;
+            ensure!(base + 2 * blocks <= n, "compressed segmentation block headers past the end of the data");
+            for b in 0..blocks {
+                let (h0, h1) = (self.words[base + 2 * b], self.words[base + 2 * b + 1]);
+                let bits = h0 >> 24;
+                ensure!(matches!(bits, 0 | 1 | 2 | 4 | 8 | 16 | 32), "invalid encoded bits {bits}");
+                ensure!(base + (h0 & 0xff_ffff) as usize + per <= n, "compressed segmentation value table past the end of the data");
+                let encoded = (bits as usize * bx * by * bz).div_ceil(32);
+                ensure!(((base + h1 as usize) & 0xff_ffff) + encoded <= n, "compressed segmentation values past the end of the data");
+            }
+        }
+        Ok(())
+    }
+
+    /// The value at `x, y, z` of `channel` (`None` outside the chunk, or
+    /// where an encoded index points past the data).
+    pub fn value(&self, [x, y, z]: [usize; 3], channel: usize) -> Option<u64> {
+        let [sx, sy, sz, channels] = self.size.map(|v| v as usize);
+        let [bx, by, bz] = self.block.map(|v| v as usize);
+        if x >= sx || y >= sy || z >= sz || channel >= channels {
+            return None;
+        }
+        let w = |i: usize| self.words.get(i).copied();
+        let base = w(channel)? as usize;
+        let block = x / bx + sx.div_ceil(bx) * (y / by + sy.div_ceil(by) * (z / bz));
+        let (h0, h1) = (w(base + 2 * block)?, w(base + 2 * block + 1)?);
+        let bits = h0 >> 24;
+        let mut index = 0usize;
+        if bits > 0 {
+            let bit = (x % bx + bx * (y % by + by * (z % bz))) * bits as usize;
+            let word = w(((base + h1 as usize) & 0xff_ffff) + bit / 32)?;
+            let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+            index = ((word >> (bit % 32)) & mask) as usize;
+        }
+        let v = base + (h0 & 0xff_ffff) as usize + if self.uint64 { 2 * index } else { index };
+        Some(w(v)? as u64 | if self.uint64 { (w(v + 1)? as u64) << 32 } else { 0 })
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.words.len() * 4
+    }
+}
+
+impl ChunkData {
+    /// The `index`th voxel (first dimension fastest) as `t`.
+    pub fn read(&self, t: ng_core::DataType, index: usize) -> ng_core::data_type::Scalar {
+        if let Some(v) = &self.view {
+            // the chunk's index → the volume's: digit by digit, first fastest
+            let (mut rest, mut at, mut stride) = (index, 0usize, 1usize);
+            for d in 0..v.full.len() {
+                let n = self.size.get(d).map_or(1, |&s| s as usize);
+                at += (v.at[d] + rest % n) * stride;
+                rest /= n;
+                stride *= v.full[d];
+            }
+            let mut one = [0u8; 8];
+            let n = v.bytes_per_voxel.min(8);
+            v.volume.copy_into(v.offset + at * v.bytes_per_voxel, &mut one[..n]);
+            return t.read(&one[..n], 0);
+        }
+        let Some(cs) = &self.compressed else { return t.read(&self.data, index) };
+        let [sx, sy, sz, _] = cs.size.map(|v| v as usize);
+        let n = sx * sy * sz;
+        let rest = index % n;
+        let value = cs.value([rest % sx, rest / sx % sy, rest / (sx * sy)], index / n).unwrap_or(0);
+        t.read(&value.to_le_bytes(), 0)
+    }
+
+    /// Every voxel, first dimension fastest: decoded where it is compressed.
+    pub fn voxels(&self) -> std::borrow::Cow<'_, [u8]> {
+        if let Some(v) = &self.view {
+            let size: Vec<usize> = self.size.iter().map(|&s| s as usize).collect();
+            return std::borrow::Cow::Owned(brick_of(&v.volume, v.offset, &v.full, &v.at, &size, v.bytes_per_voxel));
+        }
+        match &self.compressed {
+            None => std::borrow::Cow::Borrowed(&self.data),
+            Some(cs) => {
+                let bytes: Vec<u8> = cs.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::borrow::Cow::Owned(decode_compressed_segmentation(&bytes, cs.size, cs.block, cs.uint64).unwrap_or_default())
+            }
+        }
+    }
+
+    /// Bytes held: the data, or the compressed words (a view holds none of
+    /// its own: the volume is the source's).
+    pub fn held_bytes(&self) -> usize {
+        self.data.len() + self.compressed.as_ref().map_or(0, |c| c.bytes())
+    }
+
+    /// Its voxels as bytes of its own (`data`), where they were a view.
+    pub fn materialize(&mut self) {
+        if self.view.is_some() {
+            self.data = self.voxels().into_owned();
+            self.view = None;
+        }
+    }
 }
 
 /// Reads the chunk at grid position `grid` of `source`. A chunk that was
@@ -44,17 +251,76 @@ pub async fn read_chunk(source: &VolumeSource, grid: &[u64]) -> Result<ChunkData
         ChunkSourceParams::Zarr(p) => read_zarr(source, p, grid).await,
         ChunkSourceParams::N5(p) => read_n5(source, p, grid).await,
         ChunkSourceParams::DeepZoom(p) => crate::deepzoom::read_tile(source, p, grid).await,
-        ChunkSourceParams::Nifti { data, .. } => {
+        ChunkSourceParams::Nifti { data, offset, .. } => {
             let data = data.as_ref().context("NIfTI source without its data")?;
-            ensure!(grid.iter().all(|&g| g == 0), "a NIfTI volume is a single chunk");
-            Ok(ChunkData {
-                origin: vec![0.0; grid.len()],
-                size: source.spec.chunk_data_size.clone(),
-                data: data.as_ref().clone(),
-                memory_bytes: data.len(),
-            })
+            let (origin, size) = source.spec.chunk_bounds(grid);
+            nifti_brick(data, *offset, &source.spec, origin, size)
         }
     }
+}
+
+/// The chunk `origin` + `size` of a whole NIfTI volume in memory (first
+/// dimension fastest): a view onto it, nothing copied.
+fn nifti_brick(data: &VolumeBytes, offset: usize, spec: &crate::model::VolumeChunkSpec, origin: Vec<f64>, size: Vec<u32>) -> Result<ChunkData> {
+    let bpv = spec.data_type.bytes();
+    let full: Vec<usize> = spec.upper_voxel_bound.iter().map(|&u| u as usize).collect();
+    let numel: usize = full.iter().product();
+    ensure!(data.len() >= offset + numel * bpv, "NIfTI: {} bytes for {numel} voxels from byte {offset}", data.len());
+    let at: Vec<usize> = origin.iter().zip(&spec.base_voxel_offset).map(|(&o, &b)| (o - b as f64) as usize).collect();
+    ensure!(
+        at.iter().zip(&size).zip(&full).all(|((&a, &s), &f)| a + s as usize <= f),
+        "NIfTI: chunk at {at:?} of {size:?} is past the volume's {full:?}"
+    );
+    let memory_bytes = size.iter().map(|&s| s as usize).product::<usize>() * bpv;
+    let view = VolumeView { volume: data.clone(), offset, full, at, bytes_per_voxel: bpv };
+    Ok(ChunkData { origin, size, data: vec![], memory_bytes, compressed: None, view: Some(Arc::new(view)) })
+}
+
+/// The voxels of the box `at` + `size` out of a whole volume of `full`
+/// (first dimension fastest, as both are; its voxels from byte `offset`).
+/// Taken a plane of rows at a time — whole rows of the volume for the box's
+/// rows, its columns picked out here — so a volume in the JS heap is read
+/// in a few hundred copies a brick, not one per row.
+fn brick_of(data: &VolumeBytes, offset: usize, full: &[usize], at: &[usize], size: &[usize], bpv: usize) -> Vec<u8> {
+    let numel: usize = full.iter().product();
+    let mut out = vec![0u8; size.iter().product::<usize>() * bpv];
+    if at.iter().all(|&a| a == 0) && size == full {
+        data.copy_into(offset, &mut out[..numel * bpv]);
+        return out;
+    }
+    let (fx, fy) = (full[0], full.get(1).copied().unwrap_or(1));
+    let (sx, sy) = (size[0], size.get(1).copied().unwrap_or(1));
+    let (ax, ay) = (at[0], at.get(1).copied().unwrap_or(0));
+    let row = sx * bpv;
+    // the rest of the dimensions (z, channels…), counted like digits
+    let rest_size: Vec<usize> = size.iter().skip(2).copied().collect();
+    let planes: usize = rest_size.iter().product::<usize>().max(1);
+    let mut idx = vec![0usize; rest_size.len()];
+    let mut plane = vec![0u8; sy * fx * bpv];
+    let mut o = 0;
+    for _ in 0..planes {
+        // the plane's first voxel in the volume: (0, ay, at[2] + idx…)
+        let mut start = ay * fx;
+        let mut stride = fx * fy;
+        for (d, &i) in idx.iter().enumerate() {
+            start += (at[d + 2] + i) * stride;
+            stride *= full[d + 2];
+        }
+        data.copy_into(offset + start * bpv, &mut plane);
+        for y in 0..sy {
+            let from = (y * fx + ax) * bpv;
+            out[o..o + row].copy_from_slice(&plane[from..from + row]);
+            o += row;
+        }
+        for d in 0..idx.len() {
+            idx[d] += 1;
+            if idx[d] < rest_size[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    out
 }
 
 async fn read_precomputed(source: &VolumeSource, p: &crate::precomputed::ChunkParams, grid: &[u64]) -> Result<ChunkData> {
@@ -74,12 +340,35 @@ async fn read_precomputed(source: &VolumeSource, p: &crate::precomputed::ChunkPa
             crate::sharded::read(&p.location, sharding, key).await?
         }
     };
+    // Compressed segmentation stays so: the shader decodes it, as
+    // neuroglancer's does, at a fraction of the decoded size. One never
+    // written is all zero, encoded the same way.
+    if cfg!(feature = "compressed-segmentation") && p.encoding == Encoding::CompressedSegmentation {
+        let block = spec.compressed_segmentation_block_size.context("compressed segmentation without a block size")?;
+        let channels = size.get(3).copied().unwrap_or(1);
+        let shape = [size[0], size[1], size[2], channels];
+        let uint64 = spec.data_type == ng_core::DataType::Uint64;
+        let (words, memory_bytes) = match bytes {
+            Some(bytes) => {
+                ensure!(bytes.len().is_multiple_of(4), "compressed segmentation data is not a whole number of uint32s");
+                (le_words(&bytes), bytes.len())
+            }
+            None => {
+                let zeros = vec![0u8; numel * bytes_per];
+                (encode_compressed_segmentation(&zeros, shape.map(|v| v as usize), block.map(|v| v as usize), uint64), 0)
+            }
+        };
+        let cs = CompressedSegmentation::new(words, shape, block, uint64)?;
+        return Ok(ChunkData { origin, size, view: None, data: vec![], memory_bytes, compressed: Some(Arc::new(cs)) });
+    }
     let Some(bytes) = bytes else {
         return Ok(ChunkData {
             origin,
             size,
             data: vec![0; numel * bytes_per],
             memory_bytes: 0,
+            compressed: None,
+            view: None,
         });
     };
     let encoded = bytes.len();
@@ -93,6 +382,7 @@ async fn read_precomputed(source: &VolumeSource, p: &crate::precomputed::ChunkPa
             );
             bytes
         }
+        // Without the `compressed-segmentation` feature: decoded here.
         Encoding::CompressedSegmentation => {
             let block = spec.compressed_segmentation_block_size.context("compressed segmentation without a block size")?;
             let channels = size.get(3).copied().unwrap_or(1);
@@ -121,8 +411,9 @@ async fn read_precomputed(source: &VolumeSource, p: &crate::precomputed::ChunkPa
         }
         other => bail!("precomputed {other:?} chunks are not supported yet"),
     };
+    // What neuroglancer holds: a compressed chunk as it came.
     let memory_bytes = if p.encoding == Encoding::CompressedSegmentation { encoded } else { data.len() };
-    Ok(ChunkData { origin, size, data, memory_bytes })
+    Ok(ChunkData { origin, size, view: None, data, memory_bytes, compressed: None })
 }
 
 /// `n5` `download`: the chunk at `<g0>/<g1>/…`; one never written is zeros.
@@ -134,12 +425,15 @@ async fn read_n5(source: &VolumeSource, p: &crate::n5::ChunkParams, grid: &[u64]
     let numel: usize = size.iter().map(|&s| s as usize).product();
     let key = grid.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
     let Some(bytes) = p.location.read(&key, ByteRange::Full).await? else {
-        return Ok(ChunkData { origin, size, data: vec![0; numel * element], memory_bytes: 0 });
+        return Ok(ChunkData { origin, size, view: None, data: vec![0; numel * element], memory_bytes: 0, compressed: None });
     };
-    let (shape, data) = crate::n5::decode_chunk(&bytes, p.encoding, spec.data_type, spec.rank).with_context(|| format!("decoding {}", p.location.child(&key).url()))?;
+    let job = DecodeJob::N5 { encoding: p.encoding, element, rank: spec.rank };
+    let mut shape = crate::decode::decode(job, bytes).await.with_context(|| format!("decoding {}", p.location.child(&key).url()))?;
+    let data = shape.split_off(spec.rank * 4);
+    let shape: Vec<u32> = shape.as_chunks::<4>().0.iter().map(|s| u32::from_le_bytes(*s)).collect();
     if shape == size {
         let memory_bytes = data.len();
-        return Ok(ChunkData { origin, size, data, memory_bytes });
+        return Ok(ChunkData { origin, size, view: None, data, memory_bytes, compressed: None });
     }
     // Copy the overlap, row by row along the first dimension.
     let mut out = vec![0u8; numel * element];
@@ -164,15 +458,32 @@ async fn read_n5(source: &VolumeSource, p: &crate::n5::ChunkParams, grid: &[u64]
         }
     }
     let memory_bytes = out.len();
-    Ok(ChunkData { origin, size, data: out, memory_bytes })
+    Ok(ChunkData { origin, size, view: None, data: out, memory_bytes, compressed: None })
 }
 
 /// Shard indexes already read, per shard key; `None` for an absent shard.
-type ShardIndexCache = Mutex<HashMap<String, Option<Arc<ShardIndex>>>>;
+type ShardIndexCache = crate::sharded::ReadOnce<Option<Arc<ShardIndex>>>;
+
+/// Shard indexes kept: each lists a shard's sub-chunks.
+const MAX_SHARD_INDEXES: usize = 4096;
 
 fn shard_cache() -> &'static ShardIndexCache {
     static CACHE: std::sync::OnceLock<ShardIndexCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    CACHE.get_or_init(|| ShardIndexCache::new(MAX_SHARD_INDEXES))
+}
+
+/// A chunk's or sub-chunk's bytes decoded: where the jobs run elsewhere, with
+/// the metadata they need to parse the codecs there.
+async fn decode_zarr(a: &crate::zarr::ZarrArray, bytes: Vec<u8>, sub_chunk: bool) -> Result<Vec<u8>> {
+    if !crate::decode::offloaded() {
+        return crate::decode::decode_zarr(&a.codec, &bytes, sub_chunk);
+    }
+    let s = &a.source;
+    let mut data = Vec::with_capacity(s.meta.len() + s.attrs.len() + bytes.len());
+    data.extend_from_slice(&s.meta);
+    data.extend_from_slice(&s.attrs);
+    data.extend_from_slice(&bytes);
+    crate::decode::decode(DecodeJob::Zarr { v3: s.v3, meta: s.meta.len(), attrs: s.attrs.len(), sub_chunk }, data).await
 }
 
 async fn read_zarr(source: &VolumeSource, p: &crate::zarr::ChunkParams, grid: &[u64]) -> Result<ChunkData> {
@@ -195,7 +506,7 @@ async fn read_zarr(source: &VolumeSource, p: &crate::zarr::ChunkParams, grid: &[
     let size = spec.chunk_data_size.clone();
     let logical = match m.sharding() {
         None => match p.location.read(&key, ByteRange::Full).await? {
-            Some(bytes) => Some(m.decode_chunk(&bytes).with_context(|| format!("decoding {}", p.location.child(&key).url()))?),
+            Some(bytes) => Some(decode_zarr(a, bytes, false).await.with_context(|| format!("decoding {}", p.location.child(&key).url()))?),
             None => None,
         },
         Some(spec) => {
@@ -203,26 +514,22 @@ async fn read_zarr(source: &VolumeSource, p: &crate::zarr::ChunkParams, grid: &[
                 .map(|d| (logical_grid[d] % spec.sub_chunk_grid_shape[d] as u64) as usize)
                 .collect();
             let cache_key = p.location.child(&key).url();
-            let cached = shard_cache().lock().unwrap().get(&cache_key).cloned();
-            let index = match cached {
-                Some(index) => index,
-                None => {
-                    let range = match spec.index_range()? {
-                        IndexRange::Prefix(n) => ByteRange::Range { offset: 0, length: n },
-                        IndexRange::Suffix(n) => ByteRange::Suffix(n),
-                    };
-                    let index = match p.location.read(&key, range).await? {
-                        Some(bytes) => Some(Arc::new(spec.decode_index(&bytes, m.verify_checksums)?)),
-                        None => None,
-                    };
-                    shard_cache().lock().unwrap().insert(cache_key, index.clone());
-                    index
-                }
+            // Chunks of one shard are asked for together: one reads its index.
+            let read_index = async {
+                let range = match spec.index_range()? {
+                    IndexRange::Prefix(n) => ByteRange::Range { offset: 0, length: n },
+                    IndexRange::Suffix(n) => ByteRange::Suffix(n),
+                };
+                Ok(match p.location.read(&key, range).await? {
+                    Some(bytes) => Some(Arc::new(spec.decode_index(&bytes, m.verify_checksums)?)),
+                    None => None,
+                })
             };
+            let index = shard_cache().get((cache_key, 0), read_index).await?;
             match index.as_ref().and_then(|i| i.locate(&sub)) {
                 None => None,
-                Some(r) => match p.location.read(&key, ByteRange::Range { offset: r.start, length: r.end - r.start }).await? {
-                    Some(bytes) => Some(spec.decode_sub_chunk(&bytes, m.data_type, m.verify_checksums)?),
+                Some(r) => match crate::sharded::read_batched(&p.location, &key, r.start, r.end - r.start).await? {
+                    Some(bytes) => Some(decode_zarr(a, bytes, true).await?),
                     None => None,
                 },
             }
@@ -236,7 +543,7 @@ async fn read_zarr(source: &VolumeSource, p: &crate::zarr::ChunkParams, grid: &[
         None => m.fill_value.repeat(a.read_chunk_shape.iter().product()),
     };
     let memory_bytes = data.len();
-    Ok(ChunkData { origin, size, data, memory_bytes })
+    Ok(ChunkData { origin, size, view: None, data, memory_bytes, compressed: None })
 }
 
 /// Reorders a logical C-order array of `shape` into physical C order, where
@@ -332,7 +639,7 @@ pub fn decode_png(data: &[u8], area: usize, channels: usize, bytes_per_sample: u
     image.truncate(frame.buffer_size());
     ensure!(image.len() == sx * sy * components * sample_bytes, "png: unexpected decoded size");
     if sample_bytes == 2 {
-        for pair in image.chunks_exact_mut(2) {
+        for pair in image.as_chunks_mut::<2>().0.iter_mut() {
             pair.swap(0, 1);
         }
     }
@@ -352,115 +659,33 @@ pub(crate) fn transpose_2d(array: &[u8], major: usize, minor: usize) -> Vec<u8> 
     out
 }
 
-/// Decodes multi-channel compressed segmentation (the precomputed
-/// `compressed_segmentation` encoding; format in neuroglancer's
-/// `src/sliceview/compressed_segmentation/README.md`) to plain values: x
-/// fastest, then y, z, channel.
+/// Decodes multi-channel compressed segmentation to plain values: x
+/// fastest, then y, z, channel (`precomputed::compressed_segmentation`).
 pub fn decode_compressed_segmentation(data: &[u8], size: [u32; 4], block: [u32; 3], uint64: bool) -> Result<Vec<u8>> {
-    ensure!(data.len().is_multiple_of(4), "compressed segmentation data is not a whole number of uint32s");
-    let words: Vec<u32> = data.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    let [sx, sy, sz, channels] = size.map(|v| v as usize);
-    let [bx, by, bz] = block.map(|v| v as usize);
-    ensure!(bx > 0 && by > 0 && bz > 0, "zero compressed segmentation block size");
-    let per = if uint64 { 2 } else { 1 };
-    let elem = 4 * per;
-    let n = sx * sy * sz;
-    let mut out = vec![0u8; n * channels * elem];
-    let (gx, gy) = (sx.div_ceil(bx), sy.div_ceil(by));
-    let word = |i: usize| words.get(i).copied().context("compressed segmentation offset past the end of the data");
-    for c in 0..channels {
-        let base = word(c)? as usize;
-        for z in 0..sz {
-            for y in 0..sy {
-                for x in 0..sx {
-                    let block_index = x / bx + gx * (y / by + gy * (z / bz));
-                    let h0 = word(base + 2 * block_index)?;
-                    let h1 = word(base + 2 * block_index + 1)?;
-                    let table = (h0 & 0xff_ffff) as usize;
-                    let bits = h0 >> 24;
-                    ensure!(matches!(bits, 0 | 1 | 2 | 4 | 8 | 16 | 32), "invalid encoded bits {bits}");
-                    let mut index = 0usize;
-                    if bits > 0 {
-                        let within = x % bx + bx * (y % by + by * (z % bz));
-                        let bit = within * bits as usize;
-                        // As neuroglancer: the encoded-values offset is masked
-                        // to 24 bits.
-                        let values = ((base + h1 as usize) & 0xff_ffff) + bit / 32;
-                        let w = word(values)?;
-                        let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
-                        index = ((w >> (bit % 32)) & mask) as usize;
-                    }
-                    let v = base + table + per * index;
-                    let o = ((c * n) + x + sx * (y + sy * z)) * elem;
-                    out[o..o + 4].copy_from_slice(&word(v)?.to_le_bytes());
-                    if uint64 {
-                        out[o + 4..o + 8].copy_from_slice(&word(v + 1)?.to_le_bytes());
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(precomputed::compressed_segmentation::decode(data, size, block, uint64)?)
 }
 
-/// How many bytes neuroglancer's compressed segmentation encoding of `data`
-/// takes (`encodeChannels`: each channel's offset, then per channel a
-/// two-word header per block, each block's indices at the fewest of 0, 1,
-/// 2, 4, 8, 16 or 32 bits its distinct values need over the whole block
-/// size, and its sorted value table unless the channel already has one
-/// alike). `size` is x, y, z and channels; `data` x fastest, little-endian.
-/// What neuroglancer holds for a raw segmentation chunk it transcodes.
-pub fn compressed_segmentation_encoded_bytes(data: &[u8], size: [usize; 4], block: [usize; 3], uint64: bool) -> usize {
-    let element = if uint64 { 8 } else { 4 };
-    let value = |i: usize| -> u64 {
-        let b = &data[i * element..(i + 1) * element];
-        if uint64 {
-            u64::from_le_bytes(b.try_into().unwrap())
-        } else {
-            u32::from_le_bytes(b.try_into().unwrap()) as u64
-        }
-    };
-    let grid: [usize; 3] = std::array::from_fn(|i| size[i].div_ceil(block[i].max(1)));
-    let block_elements = block[0] * block[1] * block[2];
-    let mut words = size[3];
-    for c in 0..size[3] {
-        let mut tables: std::collections::HashSet<Vec<u64>> = Default::default();
-        words += 2 * grid[0] * grid[1] * grid[2];
-        for bz in 0..grid[2] {
-            for by in 0..grid[1] {
-                for bx in 0..grid[0] {
-                    let lo = [bx * block[0], by * block[1], bz * block[2]];
-                    let hi: [usize; 3] = std::array::from_fn(|i| (lo[i] + block[i]).min(size[i]));
-                    let mut values = vec![];
-                    for z in lo[2]..hi[2] {
-                        for y in lo[1]..hi[1] {
-                            for x in lo[0]..hi[0] {
-                                values.push(value(x + size[0] * (y + size[1] * (z + size[2] * c))));
-                            }
-                        }
-                    }
-                    if values.is_empty() {
-                        continue;
-                    }
-                    values.sort_unstable();
-                    values.dedup();
-                    let n = values.len();
-                    let bits = if n == 1 {
-                        0
-                    } else {
-                        let mut b = 1;
-                        while (1usize << b) < n {
-                            b *= 2;
-                        }
-                        b
-                    };
-                    words += (bits * block_elements).div_ceil(32);
-                    if tables.insert(values) {
-                        words += n * (element / 4);
-                    }
-                }
-            }
+/// Little-endian `u32`s, copied whole where the machine is little-endian.
+pub fn le_words(bytes: &[u8]) -> Vec<u32> {
+    let mut words = vec![0u32; bytes.len() / 4];
+    let n = words.len() * 4;
+    bytemuck::cast_slice_mut::<u32, u8>(&mut words).copy_from_slice(&bytes[..n]);
+    if cfg!(target_endian = "big") {
+        for w in &mut words {
+            *w = u32::from_le(*w);
         }
     }
-    words * 4
+    words
+}
+
+/// The size of [`encode_compressed_segmentation`]'s encoding, in bytes.
+pub fn compressed_segmentation_encoded_bytes(data: &[u8], size: [usize; 4], block: [usize; 3], uint64: bool) -> usize {
+    encode_compressed_segmentation(data, size, block, uint64).len() * 4
+}
+
+/// `encodeChannels`: `data` of `size` (x, y, z, channels) little-endian
+/// `uint32` or `uint64` values as compressed segmentation in `block`s, word
+/// for word as neuroglancer encodes (`precomputed::compressed_segmentation`).
+pub fn encode_compressed_segmentation(data: &[u8], size: [usize; 4], block: [usize; 3], uint64: bool) -> Vec<u32> {
+    precomputed::compressed_segmentation::encode(data, size, block, uint64)
 }

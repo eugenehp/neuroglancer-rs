@@ -317,7 +317,7 @@ pub async fn get(location: &KvStoreLocation) -> Result<DataSource> {
 
 /// `decodeChunk`: the chunk's shape (from its header) and its elements,
 /// decompressed and made little-endian.
-pub fn decode_chunk(bytes: &[u8], encoding: Encoding, data_type: DataType, rank: usize) -> Result<(Vec<u32>, Vec<u8>)> {
+pub fn decode_chunk(bytes: &[u8], encoding: Encoding, element: usize, rank: usize) -> Result<(Vec<u32>, Vec<u8>)> {
     let u16_at = |o: usize| -> Result<u16> { Ok(u16::from_be_bytes(bytes.get(o..o + 2).context("N5 chunk header truncated")?.try_into().unwrap())) };
     let mode = u16_at(0)?;
     ensure!(mode == 0, "Unsupported mode: {mode}.");
@@ -342,10 +342,9 @@ pub fn decode_chunk(bytes: &[u8], encoding: Encoding, data_type: DataType, rank:
             }
             out
         }
-        Encoding::Blosc => exg_zarr::codec::blosc_decompress(data)?,
-        Encoding::Zstd => exg_zarr::codec::zstd_decode(data)?,
+        Encoding::Blosc => zarr_codec::blosc_decompress(data)?,
+        Encoding::Zstd => zarr_codec::zstd_decode(data)?,
     };
-    let element = data_type.bytes();
     let numel: usize = shape.iter().map(|&s| s as usize).product();
     ensure!(
         out.len() == numel * element,
@@ -370,10 +369,10 @@ mod tests {
     fn chunks_decode_as_neuroglancer() {
         let mut b = vec![0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1];
         b.extend([0x01, 0x02, 0x03, 0x04]);
-        let (shape, data) = decode_chunk(&b, Encoding::Raw, DataType::Uint16, 2).unwrap();
+        let (shape, data) = decode_chunk(&b, Encoding::Raw, 2, 2).unwrap();
         assert_eq!((shape, data), (vec![2, 1], vec![0x02, 0x01, 0x04, 0x03]));
         b[1] = 1;
-        assert!(decode_chunk(&b, Encoding::Raw, DataType::Uint16, 2).is_err());
+        assert!(decode_chunk(&b, Encoding::Raw, 2, 2).is_err());
         assert_eq!(default_axes(7), ["x", "y", "z", "t", "c", "d6", "d7"]);
     }
 }

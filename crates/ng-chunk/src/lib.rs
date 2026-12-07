@@ -102,10 +102,17 @@ struct Entry<V> {
     /// Which download this entry waits on: a result from one aborted or
     /// superseded since is not this entry's.
     download: u64,
+    /// Downloads that failed in a row.
+    failures: u32,
+    /// When it was given up on, if a clock is set.
+    failed_at: Option<f64>,
 }
 
 /// Results handed back by finished tasks, with the download they came from.
 type Inbox<K, V> = Arc<Mutex<Vec<(K, u64, anyhow::Result<(V, usize)>, Option<f64>)>>>;
+
+/// How long a failed chunk stays failed before it is tried again (ms).
+const RETRY_FAILED_AFTER_MS: f64 = 30_000.0;
 
 pub struct ChunkManager<K, V> {
     entries: HashMap<K, Entry<V>>,
@@ -118,6 +125,10 @@ pub struct ChunkManager<K, V> {
     /// Numbers each download started.
     downloads: u64,
     pub max_concurrent_downloads: usize,
+    /// Times a failed download is queued again before the chunk counts as
+    /// failed. A worker lost mid-decode or a read that ran out of retries
+    /// otherwise leaves a hole for good.
+    pub max_retries: u32,
     /// Bytes of ready chunks to keep (`systemMemoryLimit`).
     pub memory_budget: usize,
     memory_used: usize,
@@ -165,6 +176,7 @@ where
             downloads: 0,
             // neuroglancer's defaults: `concurrentDownloads` 100, 2 GB system memory.
             max_concurrent_downloads: 100,
+            max_retries: 2,
             memory_budget: 2_000_000_000,
             memory_used: 0,
             clock: None,
@@ -199,6 +211,7 @@ where
 
     fn entry(&mut self, key: &K, priority: f64) -> &mut Entry<V> {
         let frame = self.frame;
+        let clock = self.clock;
         let e = self.entries.entry(key.clone()).or_insert(Entry {
             state: State::Queued,
             priority: None,
@@ -208,7 +221,18 @@ where
             latency: None,
             abort: None,
             download: 0,
+            failures: 0,
+            failed_at: None,
         });
+        // Still wanted a while after it was given up on: the outage may be
+        // over, so the hole heals without a reload.
+        if let (State::Failed(_), Some(at), Some(clock)) = (&e.state, e.failed_at, clock) {
+            if clock() - at >= RETRY_FAILED_AFTER_MS {
+                e.state = State::Queued;
+                e.failures = 0;
+                e.failed_at = None;
+            }
+        }
         e.priority = Some(e.priority.map_or(priority, |p| p.max(priority)));
         e.last_used = frame;
         e
@@ -263,8 +287,14 @@ where
                     self.stats.bytes += bytes as u64;
                 }
                 Err(err) => {
-                    e.state = State::Failed(format!("{err:#}").into());
                     self.stats.failed += 1;
+                    e.failures += 1;
+                    if e.failures <= self.max_retries {
+                        e.state = State::Queued;
+                    } else {
+                        e.state = State::Failed(format!("{err:#}").into());
+                        e.failed_at = self.clock.map(|c| c());
+                    }
                 }
             }
         }
@@ -275,6 +305,12 @@ where
     /// evicts least-recently-used ready chunks over budget. `load` makes the
     /// future for a key.
     pub fn end_frame(&mut self, mut load: impl FnMut(&K) -> LoadFuture<Loaded<V>>) {
+        self.end_frame_visible(|key, _| load(key));
+    }
+
+    /// [`end_frame`](Self::end_frame), telling `load` whether the chunk is
+    /// visible, or only wanted ahead of need.
+    pub fn end_frame_visible(&mut self, mut load: impl FnMut(&K, bool) -> LoadFuture<Loaded<V>>) {
         // Queued chunks no longer wanted are dropped, so the queue holds this
         // frame's requests only.
         self.entries
@@ -301,7 +337,8 @@ where
             e.abort = Some(abort);
             e.download = download;
             self.in_flight += 1;
-            let future = Abortable::new(load(&key), registration);
+            let visible = e.visible;
+            let future = Abortable::new(load(&key, visible), registration);
             let inbox = self.inbox.clone();
             let wake = self.wake.clone();
             let clock = self.clock;
@@ -547,12 +584,72 @@ mod tests {
     #[test]
     fn failures_are_kept_and_reported() {
         let (mut m, _) = manager(100, 10);
+        m.max_retries = 0;
         m.begin_frame();
         m.request(&7, 0.0);
         m.end_frame(|_| Box::pin(async { Err(anyhow::anyhow!("boom")) }));
         m.poll();
         m.begin_frame();
         assert!(matches!(m.request(&7, 0.0), State::Failed(e) if e.contains("boom")));
+    }
+
+    #[test]
+    fn failed_downloads_are_tried_again_a_few_times() {
+        let (mut m, _) = manager(100, 10);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let frame = |m: &mut ChunkManager<u32, Vec<u8>>, succeed_on: usize| {
+            m.poll();
+            m.begin_frame();
+            m.request(&7, 0.0);
+            let tries = tries.clone();
+            m.end_frame(move |_| {
+                let n = tries.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if n == succeed_on {
+                        Ok((vec![1], 1))
+                    } else {
+                        Err(anyhow::anyhow!("boom"))
+                    }
+                })
+            });
+        };
+        for _ in 0..4 {
+            frame(&mut m, 3);
+        }
+        m.poll();
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
+        assert!(m.get(&7).is_some(), "the third try got it");
+
+        // A chunk that keeps failing is given up on, not asked for forever.
+        let (mut m, _) = manager(100, 10);
+        tries.store(0, Ordering::SeqCst);
+        for _ in 0..10 {
+            frame(&mut m, 0);
+        }
+        m.poll();
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
+        m.begin_frame();
+        assert!(matches!(m.request(&7, 0.0), State::Failed(_)));
+    }
+
+    #[test]
+    fn a_failed_chunk_still_wanted_later_is_tried_again() {
+        static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (mut m, _) = manager(100, 10);
+        m.max_retries = 0;
+        m.clock = Some(|| NOW.load(Ordering::SeqCst) as f64);
+        m.begin_frame();
+        m.request(&7, 0.0);
+        m.end_frame(|_| Box::pin(async { Err(anyhow::anyhow!("outage")) }));
+        m.poll();
+        m.begin_frame();
+        assert!(matches!(m.request(&7, 0.0), State::Failed(_)));
+        NOW.store(RETRY_FAILED_AFTER_MS as u64, Ordering::SeqCst);
+        m.begin_frame();
+        assert!(matches!(m.request(&7, 0.0), State::Queued));
+        m.end_frame(|_| Box::pin(async { Ok((vec![1], 1)) }));
+        m.poll();
+        assert!(m.get(&7).is_some(), "healed once the outage is over");
     }
 
     /// Holds tasks until told to run them: downloads that stay in flight.

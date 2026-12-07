@@ -4,7 +4,7 @@
 //! fragments over levels of detail) and the fragments, Draco meshes whose
 //! integer positions are fractions of their octree node.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 /// The mesh directory's `info`: the format's parameters.
@@ -445,6 +445,49 @@ impl Fragment {
     pub fn bytes(&self) -> usize {
         self.positions.len() * 4 + self.normals.len() * 2 + self.indices.len() * 4
     }
+
+    /// The fragment as bytes, to come back from a decode worker: the four
+    /// lengths, then the arrays, little-endian.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.bytes() + self.sub_chunk_offsets.len() * 4);
+        for n in [self.positions.len(), self.normals.len(), self.indices.len(), self.sub_chunk_offsets.len()] {
+            out.extend((n as u32).to_le_bytes());
+        }
+        out.extend(self.positions.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(self.normals.iter().flat_map(|n| n.map(|v| v as u8)));
+        out.extend(self.indices.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(self.sub_chunk_offsets.iter().flat_map(|v| v.to_le_bytes()));
+        out
+    }
+
+    /// [`to_bytes`](Self::to_bytes) undone.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let word = |i: usize| -> Result<usize> {
+            let w = bytes.get(i * 4..i * 4 + 4).context("a fragment's lengths are cut short")?;
+            Ok(u32::from_le_bytes(w.try_into().unwrap()) as usize)
+        };
+        let (positions, normals, indices, offsets) = (word(0)?, word(1)?, word(2)?, word(3)?);
+        ensure!(bytes.len() == 16 + positions * 4 + normals * 2 + indices * 4 + offsets * 4, "a fragment of the wrong length");
+        let (head, rest) = bytes[16..].split_at(positions * 4);
+        let (middle, rest) = rest.split_at(normals * 2);
+        let (tail, end) = rest.split_at(indices * 4);
+        let words = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<u32>>();
+        Ok(Fragment {
+            positions: words(head).into_iter().map(f32::from_bits).collect(),
+            normals: middle.as_chunks::<2>().0.iter().map(|n| [n[0] as i8, n[1] as i8]).collect(),
+            indices: words(tail),
+            sub_chunk_offsets: words(end),
+        })
+    }
+}
+
+/// [`decode_fragment`], in a decode worker where there are any: Draco is the
+/// slowest thing a mesh does, and on the page it would stall the frames.
+pub async fn decode_fragment_job(bytes: Vec<u8>, bits: u32, partition: bool) -> Result<Fragment> {
+    if crate::decode::offloaded() {
+        return Fragment::from_bytes(&crate::decode::decode(crate::decode::DecodeJob::Draco { bits, partition }, bytes).await?);
+    }
+    decode_fragment(&bytes, bits, partition)
 }
 
 /// `neuroglancer_draco_decode` then `convertMeshData`: the Draco mesh's
@@ -512,6 +555,21 @@ pub fn decode_fragment(bytes: &[u8], bits: u32, partition: bool) -> Result<Fragm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fragment_survives_the_trip_from_a_worker() {
+        let fragment = Fragment {
+            positions: vec![0.25, -1.5, 3.0],
+            normals: vec![[-128, 127], [0, -1]],
+            indices: vec![0, 1, u32::MAX],
+            sub_chunk_offsets: vec![0, 3],
+        };
+        let bytes = fragment.to_bytes();
+        assert_eq!(Fragment::from_bytes(&bytes).unwrap(), fragment);
+        assert_eq!(Fragment::from_bytes(&Fragment::default().to_bytes()).unwrap(), Fragment::default());
+        assert!(Fragment::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Fragment::from_bytes(&bytes[..3]).is_err());
+    }
 
     #[test]
     fn zorder_and_octrees_as_neuroglancer() {

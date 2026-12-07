@@ -50,34 +50,39 @@ pub fn default_data_type_range(t: DataType) -> Interval {
     })
 }
 
+/// The WGSL function a voxel of `t` goes through, from the texture to the
+/// float value the shaders expect (its name, and itself), where it is stored
+/// as less: 8 and 16-bit types take a quarter and a half of the upload and the
+/// GPU memory of a float. `uint8` reads as the fraction of 255 that `R8Unorm`
+/// gives, and `v / 255 * 255` is far closer to `v` than the half that rounding
+/// allows; the integers are exact in a float as they are.
+pub(crate) fn voxel_decoder(t: DataType) -> (&'static str, &'static str) {
+    match t {
+        DataType::Uint8 => ("ng_voxel_value", "fn ng_voxel_value(v : vec4<f32>) -> vec4<f32> {\n    return vec4<f32>(round(v.r * 255.0), 0.0, 0.0, 1.0);\n}\n"),
+        DataType::Uint16 => ("ng_voxel_value", "fn ng_voxel_value(v : vec4<u32>) -> vec4<f32> {\n    return vec4<f32>(f32(v.r), 0.0, 0.0, 1.0);\n}\n"),
+        DataType::Int8 => ("ng_voxel_value", "fn ng_voxel_value(v : vec4<u32>) -> vec4<f32> {\n    return vec4<f32>(f32(bitcast<i32>(v.r << 24u) >> 24u), 0.0, 0.0, 1.0);\n}\n"),
+        DataType::Int16 => ("ng_voxel_value", "fn ng_voxel_value(v : vec4<u32>) -> vec4<f32> {\n    return vec4<f32>(f32(bitcast<i32>(v.r << 16u) >> 16u), 0.0, 0.0, 1.0);\n}\n"),
+        _ => ("", ""),
+    }
+}
+
 /// The volume format a data type is uploaded as.
 pub fn volume_format(t: DataType) -> VolumeFormat {
     match t {
-        DataType::Uint8 | DataType::Int8 | DataType::Uint16 | DataType::Int16 | DataType::Float32 => {
-            VolumeFormat::R32Float
-        }
+        // Read back exactly by `voxel_decoder`.
+        DataType::Uint8 => VolumeFormat::R8Unorm,
+        DataType::Int8 => VolumeFormat::R8Uint,
+        DataType::Uint16 | DataType::Int16 => VolumeFormat::R16Uint,
+        DataType::Float32 => VolumeFormat::R32Float,
         DataType::Uint32 | DataType::Int32 => VolumeFormat::R32Uint,
         DataType::Uint64 => VolumeFormat::Rg32Uint,
     }
 }
 
 /// Converts little-endian voxels of `t` to the bytes of [`volume_format`].
-pub fn upload_bytes(t: DataType, data: &[u8]) -> Vec<u8> {
-    let to_f32 = |v: f32| v.to_le_bytes();
-    match t {
-        DataType::Uint8 => data.iter().flat_map(|&b| to_f32(b as f32)).collect(),
-        DataType::Int8 => data.iter().flat_map(|&b| to_f32(b as i8 as f32)).collect(),
-        DataType::Uint16 => data
-            .chunks_exact(2)
-            .flat_map(|c| to_f32(u16::from_le_bytes([c[0], c[1]]) as f32))
-            .collect(),
-        DataType::Int16 => data
-            .chunks_exact(2)
-            .flat_map(|c| to_f32(i16::from_le_bytes([c[0], c[1]]) as f32))
-            .collect(),
-        // Already in the uploaded layout.
-        DataType::Float32 | DataType::Uint32 | DataType::Int32 | DataType::Uint64 => data.to_vec(),
-    }
+pub fn upload_bytes(_t: DataType, data: &[u8]) -> Vec<u8> {
+    // Every format holds the voxels as they come.
+    data.to_vec()
 }
 
 /// `computeInvlerp` per data type (`src/webgl/lerp.ts`), then
@@ -95,10 +100,11 @@ pub fn upload_bytes(t: DataType, data: &[u8]) -> Vec<u8> {
 /// gives `lo` for NaN, where WGSL leaves it unspecified. It is caught by its
 /// bits, which survive fast-math compilation.
 pub fn color_wgsl(t: DataType) -> (VolumeSample, String) {
+    let (_, decoder) = voxel_decoder(t);
     let (sample, scalar, invlerp) = match t {
-        DataType::Uint8 | DataType::Int8 | DataType::Uint16 | DataType::Int16 | DataType::Float32 => {
-            (VolumeSample::Float, "f32", "return (value.r - params[0].x) * params[0].y;")
-        }
+        DataType::Uint8 => (VolumeSample::Float, "f32", "return (ng_voxel_value(value).r - params[0].x) * params[0].y;"),
+        DataType::Int8 | DataType::Uint16 | DataType::Int16 => (VolumeSample::Uint, "u32", "return (ng_voxel_value(value).r - params[0].x) * params[0].y;"),
+        DataType::Float32 => (VolumeSample::Float, "f32", "return (value.r - params[0].x) * params[0].y;"),
         DataType::Uint32 => (
             VolumeSample::Uint,
             "u32",
@@ -167,7 +173,7 @@ pub fn color_wgsl(t: DataType) -> (VolumeSample, String) {
     };
     let wgsl = format!(
         r#"
-fn ng_u32(lo : f32, hi : f32) -> u32 {{
+{decoder}fn ng_u32(lo : f32, hi : f32) -> u32 {{
     return u32(lo) | (u32(hi) << 16u);
 }}
 fn ng_invlerp(value : vec4<{scalar}>, params : array<vec4<f32>, 4>) -> f32 {{
@@ -265,10 +271,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_keeps_values_exact() {
-        let bytes = upload_bytes(DataType::Int16, &(-32768i16).to_le_bytes());
-        assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()), -32768.0);
-        let bytes = upload_bytes(DataType::Int8, &[0xff]);
-        assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()), -1.0);
+    fn voxels_are_stored_as_they_come_and_read_back_exact() {
+        for (t, format) in [
+            (DataType::Uint8, VolumeFormat::R8Unorm),
+            (DataType::Int8, VolumeFormat::R8Uint),
+            (DataType::Uint16, VolumeFormat::R16Uint),
+            (DataType::Int16, VolumeFormat::R16Uint),
+            (DataType::Float32, VolumeFormat::R32Float),
+        ] {
+            assert_eq!(volume_format(t), format);
+            assert_eq!(format.bytes_per_texel() as usize, t.bytes());
+            assert_eq!(upload_bytes(t, &[1, 2, 3, 4]), [1, 2, 3, 4]);
+        }
+        // What the decoder computes, at f32, for every value.
+        for v in 0..=255u32 {
+            assert_eq!((v as f32 / 255.0 * 255.0).round() as u32, v);
+        }
+        for bits in 0..=u16::MAX as u32 {
+            assert_eq!(((bits << 16) as i32 >> 16) as f32, bits as u16 as i16 as f32);
+            assert_eq!(((bits << 24) as i32 >> 24) as f32, bits as u8 as i8 as f32);
+        }
     }
 }

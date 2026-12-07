@@ -11,8 +11,8 @@
 //! `?domtext=0` / `?domtext=1`: all UI text on the canvas / all as DOM.
 //! `?workers=0`: chunks decoded on the page rather than in workers.
 //! `?credits=0`: without the port's credits (footer, Settings' About).
-//! `?cache=1`: downloads kept in the browser's Cache Storage (HTTPS or
-//! localhost only), so a dataset seen before loads from there.
+//! `?cache=0`: downloads not kept in the browser's Cache Storage (HTTPS or
+//! localhost only), from where a dataset seen before otherwise loads.
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -33,8 +33,8 @@ mod web {
         };
         // `?workers=0`: decode on the page.
         let decode_workers = (params.get("workers").as_deref() != Some("0")).then(|| "./decode_worker.js".to_owned());
-        // `?cache=1`: what is downloaded kept in the browser, for next time.
-        let cache = (params.get("cache").as_deref() == Some("1")).then(|| "neuroglancer-rs".to_owned());
+        // What is downloaded is kept in the browser, for next time (`?cache=0`: not).
+        let cache = (params.get("cache").as_deref() != Some("0")).then(|| "neuroglancer-rs".to_owned());
         // `?credits=0`: without the port's credits (for comparing with neuroglancer).
         let no_attribution = params.get("credits").as_deref() == Some("0");
         neuroglancer::web::start(WebOptions { canvas: None, no_ui: params.get("ui").as_deref() == Some("0"), dom_text, url_hash: true, decode_workers, cache, no_attribution }).await?;
@@ -66,6 +66,12 @@ mod web {
             log::info!("open with ?url=<data source> or #!<viewer state> to load data");
         }
         Ok(())
+    }
+
+    /// What loading and frames have cost so far (`ng_viewer::perf::Perf`).
+    #[wasm_bindgen(js_name = perfStats)]
+    pub fn perf_stats() -> String {
+        with_engine(|e| format!("{:?}", e.viewer().perf())).unwrap_or_default()
     }
 
     /// `viewer.isReady()`: every layer's sources loaded (or failed) and

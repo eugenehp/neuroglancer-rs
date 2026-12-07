@@ -149,6 +149,14 @@ impl KvStore for ZipStore {
     }
 }
 
+/// A gzip stream inflated (a NIfTI source inflates its file in a worker
+/// instead: [`KvStore::gzip_source`]).
+async fn gunzip(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = vec![];
+    flate2::read::MultiGzDecoder::new(raw).read_to_end(&mut out).context("gzip")?;
+    Ok(out)
+}
+
 /// A gzip-compressed value at `base`, decompressed (`|gzip:`).
 pub struct GzipStore {
     base: KvStoreLocation,
@@ -169,14 +177,21 @@ impl KvStore for GzipStore {
                 return Ok(None);
             }
             let Some(raw) = base.read("", ByteRange::Full).await? else { return Ok(None) };
-            let mut out = vec![];
-            flate2::read::MultiGzDecoder::new(&raw[..]).read_to_end(&mut out).context("gzip")?;
+            let mut out = gunzip(&raw).await?;
             let (offset, length) = range.resolve(out.len() as u64);
-            Ok(Some(out[offset as usize..(offset + length) as usize].to_vec()))
+            if offset == 0 && length as usize == out.len() {
+                return Ok(Some(out)); // the whole value: not copied again
+            }
+            out.truncate((offset + length) as usize);
+            Ok(Some(out.split_off(offset as usize)))
         })
     }
 
     fn url(&self, key: &str) -> String {
         format!("{}|gzip:{key}", self.base.url())
+    }
+
+    fn gzip_source(&self) -> Option<KvStoreLocation> {
+        Some(self.base.clone())
     }
 }

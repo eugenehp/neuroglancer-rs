@@ -7,7 +7,6 @@
 //! `tests/datasource/test_util.ts` does, so it can be compared with
 //! neuroglancer's own metadata snapshots.
 
-use std::sync::Arc;
 
 use ng_core::coordinate_space::CoordinateSpaceBounds;
 use ng_core::{js, matrix, CoordinateSpace, DataType};
@@ -78,7 +77,8 @@ pub enum ChunkSourceParams {
     DeepZoom(crate::deepzoom::ChunkParams),
     /// A NIfTI file is one chunk, held in memory once read (`None` for
     /// metadata only).
-    Nifti { url: String, data: Option<Arc<Vec<u8>>> },
+    /// `data`: the volume in memory, its voxels from byte `offset` on
+    Nifti { url: String, data: Option<crate::chunk::VolumeBytes>, offset: usize },
 }
 
 /// `SliceViewSingleResolutionSource`.

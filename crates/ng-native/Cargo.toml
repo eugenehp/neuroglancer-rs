@@ -10,6 +10,12 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[features]
+default = ["http2", "compressed-segmentation"]
+# `neuroglancer`'s: reads over HTTP/2, and segmentation decoded in the shader.
+http2 = ["neuroglancer/http2"]
+compressed-segmentation = ["neuroglancer/compressed-segmentation"]
+
 [dependencies]
-neuroglancer = { workspace = true, features = ["winit"] }
+neuroglancer = { workspace = true, default-features = false, features = ["winit"] }
 env_logger.workspace = true

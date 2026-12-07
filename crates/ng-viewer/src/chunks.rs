@@ -74,6 +74,16 @@ impl PanelCamera {
         }
     }
 
+    /// The same panel `factor` times closer, about its centre: what a host
+    /// zooming in on the middle of the view will see.
+    pub fn zoomed(&self, factor: f64) -> Self {
+        let mut inv_view = self.inv_view;
+        for x in &mut inv_view[..8] {
+            *x /= factor;
+        }
+        Self { inv_view, width: self.width, height: self.height }
+    }
+
     /// Display coordinates → NDC (z: along the view direction, 1 view pixel
     /// per unit).
     pub fn view_projection(&self) -> [f64; 16] {
@@ -911,6 +921,21 @@ pub fn transcode_block(layer: &VolumeLayer, s: usize, info: &DisplayDimensionRen
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_zoomed_panel_has_finer_pixels_and_the_same_centre() {
+        let mut inv = [0.0f32; 16];
+        for (i, v) in [(0, 2.0), (5, 2.0), (10, 1.0), (12, 7.0), (13, -3.0), (15, 1.0)] {
+            inv[i] = v;
+        }
+        let a = PanelCamera::new(inv, 100.0, 80.0);
+        let b = a.zoomed(4.0);
+        assert_eq!(b.inv_view[0], 0.5);
+        assert_eq!(b.inv_view[5], 0.5);
+        assert_eq!(b.inv_view[10], 1.0);
+        assert_eq!(&b.inv_view[12..], &a.inv_view[12..]);
+        assert_eq!((b.width, b.height), (100.0, 80.0));
+    }
+
     use super::*;
 
     #[test]

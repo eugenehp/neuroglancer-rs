@@ -355,6 +355,20 @@ pub fn segmentation_settings(o: &Map<String, Value>) -> Result<(SegmentationDisp
 
 /// `crossSectionBackgroundColor`: `#rgb`, `#rrggbb`, or the keyword colours
 /// most states use. Others are reported and leave the default.
+/// A segmentation layer's `segmentColors`: (ID, colour) for each segment
+/// given its own colour (`segmentStatedColors`); unparsable entries left
+/// out, as neuroglancer drops them.
+pub fn segment_colors(o: &Map<String, Value>) -> Vec<(u64, [f32; 3])> {
+    o.get("segmentColors")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((parse_uint64(&Value::String(k.clone())).ok()?, parse_color(v.as_str()?)?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_color(s: &str) -> Option<[f32; 3]> {
     let hex = |h: &str| u8::from_str_radix(h, 16).ok().map(|v| v as f32 / 255.0);
     let s = s.trim();

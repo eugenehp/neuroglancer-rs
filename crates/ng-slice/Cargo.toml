@@ -1,0 +1,24 @@
+[package]
+name = "ng-slice"
+description = "neuroglancer-rs without a GPU: a volume's cross-sections composed on the CPU from its chunks, its segments' meshes, for any renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ng-chunk.workspace = true
+ng-core.workspace = true
+# segmentation chunks kept compressed (read in place): a decoded 64³ uint64
+# chunk is 2 MB, so three planes through a sample would not fit
+ng-datasource = { workspace = true, features = ["compressed-segmentation"] }
+ng-kvstore.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }

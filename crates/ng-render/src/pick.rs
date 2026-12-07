@@ -104,8 +104,8 @@ impl PickReadback {
         let mut z = Vec::with_capacity(d * d);
         let mut pick = Vec::with_capacity(d * d);
         for y in 0..d {
-            z.extend(row(0, y).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())));
-            pick.extend(row(1, y).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())));
+            z.extend(row(0, y).as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
+            pick.extend(row(1, y).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
         }
         Some((z, pick))
     }

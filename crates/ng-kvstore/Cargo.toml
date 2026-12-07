@@ -10,6 +10,16 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[features]
+default = ["http2", "tls-graviola"]
+# Native reads over HTTP/2 where the server offers it (`http::send`).
+http2 = ["dep:reqwest", "dep:rustls"]
+# https's cryptography (natively; the browser's fetch does TLS on wasm), pure
+# Rust either way: graviola's (formally verified, x86-64 and aarch64) or
+# RustCrypto's (every target). With both, graviola where it runs.
+tls-graviola = ["dep:rustls-graviola"]
+tls-rustcrypto = ["dep:rustls-rustcrypto"]
+
 [dependencies]
 log.workspace = true
 anyhow.workspace = true
@@ -17,8 +27,21 @@ futures.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Blocking HTTP: reads run on worker threads natively.
-ureq = "2"
+# Blocking HTTP: reads run on worker threads natively. `gzip`, `brotli`: a
+# body sent with `Content-Encoding: gzip` (EBRAINS' precomputed always is) or
+# `br` (Open NeuroData's chunks are) inflated, as a browser's fetch does — in
+# pure Rust (`brotli-decompressor`, `brotli`). https in pure Rust:
+# rustls with webpki's roots and a `tls-*` feature's cryptography, no C
+# compiler (the default rustls providers build ring's or aws-lc's C).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "brotli"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+webpki-roots = "1"
+# HTTP/2, the default natively (see `http::clients`); rustls as ureq.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-no-provider", "http2", "gzip", "brotli"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+
+[target.'cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+rustls-graviola = { version = "0.4", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

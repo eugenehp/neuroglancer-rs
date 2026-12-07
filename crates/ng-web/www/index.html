@@ -4,16 +4,22 @@
   <meta charset="utf-8">
   <title>neuroglancer-rs</title>
   <link rel="icon" href="data:,">
+  <!-- Fetched before the module below asks: it is the longest wait on a first
+       visit, and the buckets' connection can be ready when it is done. -->
+  <link rel="modulepreload" href="./pkg/ng_web.js">
+  <link rel="preload" href="./pkg/ng_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+  <link rel="preconnect" href="https://storage.googleapis.com" crossorigin>
   <style>html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }</style>
 </head>
 <body>
   <script type="module">
-    import init, { uiTextRects, dataHistogram, isReady } from "./pkg/ng_web.js";
+    import init, { uiTextRects, dataHistogram, isReady, perfStats } from "./pkg/ng_web.js";
     // Hooks for scripts (the reference harness), once the module is in.
     init().then(() => {
       window.uiTextRects = uiTextRects;
       window.dataHistogram = dataHistogram;
       window.isReady = isReady;
+      window.perfStats = perfStats;
     });
   </script>
 </body>

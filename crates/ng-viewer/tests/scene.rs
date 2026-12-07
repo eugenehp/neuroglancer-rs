@@ -275,7 +275,7 @@ fn scene_volume_renders_images() {
         let color = readback::texture_bytes(&device, &queue, out.color.texture());
         let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/ng-viewer-scene-volume-{mode}-{slices}.png"));
         std::fs::write(&png, threers::encode_png(W, H, &color)).unwrap();
-        color.chunks_exact(4).filter(|p| p[3] > 0).count()
+        color.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count()
     };
     // the camera sees the data: its slices are drawn
     let slices = draw("off", true);
@@ -395,7 +395,7 @@ fn scene_slices_are_not_redrawn_for_a_moving_camera() {
         let t = target("host frame");
         let view = t.create_view(&Default::default());
         viewer.composite_scene(&view, wgpu::TextureFormat::Rgba8Unorm, &host_depth(depth), 1, false);
-        readback::texture_bytes(&device, &queue, &t).chunks_exact(4).filter(|p| p[3] > 0).count()
+        readback::texture_bytes(&device, &queue, &t).as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count()
     };
     assert!(drawn_pixels(1.0) > 0, "nothing composited over a clear depth");
     assert_eq!(drawn_pixels(0.0), 0, "composited through a nearer host surface");

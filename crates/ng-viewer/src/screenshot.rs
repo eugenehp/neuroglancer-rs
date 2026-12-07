@@ -72,7 +72,7 @@ pub(crate) fn crop(data: &[u8], padded_row: u32, region: (u32, u32, u32, u32), b
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for row in y..y + h {
         let start = (row * padded_row + x * 4) as usize;
-        for px in data[start..start + (w * 4) as usize].chunks_exact(4) {
+        for px in data[start..start + (w * 4) as usize].as_chunks::<4>().0.iter() {
             if bgra {
                 out.extend_from_slice(&[px[2], px[1], px[0], 255]);
             } else {

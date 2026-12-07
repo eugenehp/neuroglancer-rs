@@ -55,7 +55,9 @@ impl Viewer {
                     normal = normal.map(|x| (x * (1.0 / len)) as f32 as f64);
                 }
                 let scalar = (light[0] * normal[0] + light[1] * normal[1] + light[2] * normal[2]).abs();
-                let factor = (0.2 + scalar * 0.8) as f32;
+                // neuroglancer lights its planes so they read as geometry; in a
+                // host's scene a plane's greys are the data, whatever the angle
+                let factor = if self.scene.is_some() { 1.0 } else { (0.2 + scalar * 0.8) as f32 };
                 // Maps (±1, ±1, 0) to the slice view's corners, then to clip.
                 let mut m = [0f32; 16];
                 m[0] = (sw as f64 / 2.0) as f32;
@@ -522,15 +524,19 @@ impl Viewer {
                     missing += 1;
                     continue;
                 };
-                present += 1;
-                drawn.push((chunk.clone(), ps.chunk_display_dims, ps.fixed.clone()));
                 let tkey: TextureKey = (ps.scale, grid.clone(), offsets.clone());
                 let Some(state) = self.layers[li].render.as_mut() else { break };
+                if !state.textures.contains_key(&tkey) && !self.uploads.allow(self.chunks.clock.is_some()) {
+                    missing += 1;
+                    continue;
+                }
+                present += 1;
+                drawn.push((chunk.clone(), ps.chunk_display_dims, ps.fixed.clone()));
                 if !state.textures.contains_key(&tkey) {
                     let draw = chunks::ChunkDraw { scale: ps.scale, grid: grid.clone(), chunk_display_dims: ps.chunk_display_dims, fixed: ps.fixed.clone(), rect: [0.0; 4], ndc_to_texture: [0.0; 16], clip: chunks::ChunkDraw::UNCLIPPED };
                     let (format, upload) = state.upload_format();
-                    let volume = upload_slab(&self.device, &self.queue, &state.layer, &chunk, &draw, format, upload, true);
-                    state.textures.insert(tkey.clone(), ChunkTexture { volume, bindings: Default::default(), last_used: frame });
+                    let (volume, bytes) = upload_slab(&self.device, &self.queue, &state.layer, &chunk, &draw, format, upload, true, &mut self.uploads, self.chunks.clock);
+                    state.textures.insert(tkey.clone(), ChunkTexture { volume, bindings: Default::default(), last_used: frame, bytes, compressed: false });
                 }
                 if let Some(t) = state.textures.get_mut(&tkey) {
                     t.last_used = frame;
@@ -652,19 +658,34 @@ impl Viewer {
     /// overlays drawn over a slice panel (annotations, axis lines, scale
     /// bar) only show there, so they are left out too.
     pub(crate) fn render_into(&mut self, target: Option<&wgpu::TextureView>) {
+        let clock = self.chunks.clock;
+        self.uploads.begin_frame(clock.map(|c| c()), self.has_layer());
+        self.render_frame(target);
+        let waiting = self.uploads.deferred;
+        let loading = self.is_loading();
+        self.uploads.end_frame(clock.map(|c| c()), loading);
+        if waiting {
+            (self.wake)();
+        }
+    }
+
+    fn render_frame(&mut self, target: Option<&wgpu::TextureView>) {
+        // what each part of the frame took, kept for the longest frame (`Perf::parts`)
+        let t0 = self.chunks.clock.map_or(0.0, |c| c());
         self.frame += 1;
         self.process_legends();
         self.update_zoom_gates();
         // the downloads at once tuned as they download: pushback is chunks
         // failing and requests the server made us ask again (429, 5xx:
         // retried by ng-kvstore, so mostly not failed)
+        let mut limit = self.settings.concurrent_downloads.max(1.0) as usize;
         if let (Some(a), Some(clock)) = (&mut self.adaptive_downloads, self.chunks.clock) {
             let mut stats = self.chunks.stats;
             stats.failed += ng_kvstore::retried().saturating_sub(self.retried_base);
             a.observe(clock(), stats);
-            self.settings.concurrent_downloads = a.concurrency as f64;
+            limit = limit.min(a.concurrency);
         }
-        self.chunks.max_concurrent_downloads = self.settings.concurrent_downloads.max(1.0) as usize;
+        self.chunks.max_concurrent_downloads = limit;
         self.chunks.memory_budget = self.settings.system_memory_limit.max(0.0) as usize;
         // The other caches follow the same setting (each a quarter of it), so
         // `systemMemoryLimit` bounds the whole viewer: in a 32-bit wasm memory
@@ -737,6 +758,7 @@ impl Viewer {
         let background = self.background;
         let has_slices = panel_rects.iter().any(|(p, _)| matches!(p, Panel::Slice(_)));
         let slice_skeletons = if has_slices && valid { self.skeleton_draws(&hovered, &info, true) } else { vec![] };
+        let t1 = self.chunks.clock.map_or(0.0, |c| c());
         for &(panel, phys) in &panel_rects {
             let Panel::Slice(axes) = panel else { continue };
             let i = NamedAxes::ALL.iter().position(|&a| a == axes).unwrap();
@@ -823,6 +845,19 @@ impl Viewer {
                 drawn += 1;
                 order.hash(&mut fingerprint);
                 let mut ops = vec![];
+                // A zoom the host says is coming: the finer scales of the view
+                // it leads to, behind every visible chunk (and, not drawn, the
+                // first the cache lets go).
+                if self.lookahead > 1.0 {
+                    let near = camera.zoomed(self.lookahead);
+                    let ahead = visible_scales(&sources, near.pixel_size(&info), target);
+                    for (rank, &s) in ahead.iter().filter(|s| !scales.contains(s)).enumerate() {
+                        let Some(ps) = sources[s].as_ref() else { continue };
+                        for draw in visible_chunks(&state.layer, ps, &near) {
+                            self.chunks.request_prefetch(&(id, s, draw.grid), PREFETCH_TIER - 1e9 * rank as f64);
+                        }
+                    }
+                }
                 // `scales` runs coarse to fine. Draw finest first: under the
                 // depth test, coarser data only fills gaps.
                 for (priority_index, &s) in scales.iter().enumerate().rev() {
@@ -904,13 +939,25 @@ impl Viewer {
                         }
                         let offsets: Vec<u32> = draw.fixed.iter().map(|f| f.2).collect();
                         let tkey: TextureKey = (s, draw.grid.clone(), offsets);
-                        let (format, upload) = state.upload_format();
-                        let texture = state.textures.entry(tkey.clone()).or_insert_with(|| ChunkTexture {
-                            volume: upload_slab(&self.device, &self.queue, &state.layer, &chunk, &draw, format, upload, matches!(state.kind, LayerKind::Image { .. })),
-                            bindings: Default::default(),
-                            last_used: frame,
-                        });
-                        texture.last_used = frame;
+                        // Over the frame's budget, it waits for the next:
+                        // coarser data shows through meanwhile.
+                        if !state.textures.contains_key(&tkey) {
+                            if !self.uploads.allow(self.chunks.clock.is_some()) {
+                                continue;
+                            }
+                            let (format, upload) = state.upload_format();
+                            let stack = matches!(state.kind, LayerKind::Image { .. });
+                            let packed = if state.compressed_pipelines.is_some() { upload_compressed(&self.device, &self.queue, &state.layer, &chunk, &draw, &mut self.uploads, self.chunks.clock) } else { None };
+                            let compressed = packed.is_some();
+                            let (volume, bytes) = match packed {
+                                Some(uploaded) => uploaded,
+                                None => upload_slab(&self.device, &self.queue, &state.layer, &chunk, &draw, format, upload, stack, &mut self.uploads, self.chunks.clock),
+                            };
+                            state.textures.insert(tkey.clone(), ChunkTexture { volume, bindings: Default::default(), last_used: frame, bytes, compressed });
+                        }
+                        if let Some(texture) = state.textures.get_mut(&tkey) {
+                            texture.last_used = frame;
+                        }
                         tkey.hash(&mut fingerprint);
                         (rect.x, rect.y, rect.width, rect.height).hash(&mut fingerprint);
                         params.ndc_to_voxel.elements.map(f32::to_bits).hash(&mut fingerprint);
@@ -927,12 +974,17 @@ impl Viewer {
                 pf.target.clear(&mut encoder);
                 for (li, order, ops) in &layer_draws {
                     let Some(state) = self.layers[*li].render.as_mut() else { continue };
-                    let pipeline = state.pipelines.for_layer(*order);
+                    let plain = state.pipelines.for_layer(*order);
+                    let packed = state.compressed_pipelines.as_ref().map(|p| p.for_layer(*order));
                     // The lookup (the fields, apart from the textures).
                     let lookup = state.visible.as_ref().map(|(set, _)| &set.view).or(state.shader.as_ref().map(|s| &s.uniforms.view));
                     let mut pass = pf.target.begin_layer(&mut encoder, *order);
                     for (tkey, rect, params) in ops {
                         let Some(texture) = state.textures.get_mut(tkey) else { continue };
+                        let pipeline = match packed {
+                            Some(packed) if texture.compressed => packed,
+                            _ => plain,
+                        };
                         // Bindings are made per pipeline: a layer's place in
                         // the drawing order picks it.
                         let slot = &mut texture.bindings[i][(*order > 0) as usize];
@@ -1155,12 +1207,14 @@ impl Viewer {
                 self.compositor.draw(&self.queue, &mut encoder, target, phys, &pf.to_frame, background);
             }
         }
+        let t2 = self.chunks.clock.map_or(0.0, |c| c());
         if valid {
             if let Some(&(_, phys)) = panel_rects.iter().find(|(p, _)| *p == Panel::Perspective) {
                 self.render_perspective(&mut encoder, target, phys, &slice_views, &info, &position, background);
             }
         }
         self.queue.submit([encoder.finish()]);
+        let t3 = self.chunks.clock.map_or(0.0, |c| c());
         if let Some(pick) = self.pending_pick.as_mut().filter(|p| !p.mapped) {
             pick.readback.map(self.wake.clone());
             pick.mapped = true;
@@ -1255,10 +1309,10 @@ impl Viewer {
             let read = reads.get(key).cloned();
             Box::pin(async move {
                 let (location, path, offset, length, bits, partition) = read.ok_or_else(|| anyhow::anyhow!("the fragment is not wanted"))?;
-                let bytes = location.read(&path, ng_kvstore::ByteRange::Range { offset, length }).await?.ok_or_else(|| anyhow::anyhow!("no fragment data in {path}"))?;
+                let bytes = ng_datasource::sharded::read_batched(&location, &path, offset, length).await?.ok_or_else(|| anyhow::anyhow!("no fragment data in {path}"))?;
                 // `strictByteRange`.
                 anyhow::ensure!(bytes.len() as u64 == length, "Received truncated response for {path}");
-                let fragment = ng_datasource::multiscale_mesh::decode_fragment(&bytes, bits, partition)?;
+                let fragment = ng_datasource::multiscale_mesh::decode_fragment_job(bytes, bits, partition).await?;
                 let size = fragment.bytes();
                 Ok((fragment, size))
             })
@@ -1276,29 +1330,43 @@ impl Viewer {
                 }
             }
         }
-        self.chunks.end_frame(|(id, s, grid)| {
+        self.chunks.end_frame_visible(|(id, s, grid), visible| {
             let source = scales.get(id).and_then(|v| v.get(*s)).cloned();
             let block = blocks.get(&(*id, *s)).copied();
             let grid = grid.clone();
-            Box::pin(async move {
+            ng_kvstore::with_priority(!visible, async move {
                 let source = source.ok_or_else(|| anyhow::anyhow!("the layer is gone"))?;
-                let data = read_chunk(&source, &grid).await?;
-                // As neuroglancer counts it (the statistics' memory): a
-                // chunk it transcodes at its encoded size.
-                let bytes = match block {
-                    Some(block) if data.memory_bytes > 0 => {
+                let mut data = read_chunk(&source, &grid).await?;
+                // Segmentation neuroglancer transcodes, transcoded: kept as
+                // compressed segmentation, which the shader decodes (with the
+                // `compressed-segmentation` feature; else only counted). As
+                // neuroglancer counts it (the statistics' memory), at its
+                // encoded size; one never written, at none.
+                let counted = match block {
+                    Some(block) if data.compressed.is_none() => {
+                        // transcoded from bytes of its own (an in-memory NIfTI's
+                        // brick is a view until now)
+                        data.materialize();
                         let z = &data.size;
-                        let shape = [z[0] as usize, z[1] as usize, z[2] as usize, z.get(3).copied().unwrap_or(1) as usize];
-                        ng_datasource::chunk::compressed_segmentation_encoded_bytes(&data.data, shape, block, source.spec.data_type == DataType::Uint64)
+                        let shape = [z[0], z[1], z[2], z.get(3).copied().unwrap_or(1)];
+                        let uint64 = source.spec.data_type == ng_core::DataType::Uint64;
+                        // In a decode worker, in a browser: a block sort per
+                        // block, which on the page would hold up its frames.
+                        let job = ng_datasource::decode::DecodeJob::EncodeCompressedSegmentation { size: shape, block: block.map(|v| v as u32), uint64 };
+                        let input = if cfg!(feature = "compressed-segmentation") { std::mem::take(&mut data.data) } else { data.data.clone() };
+                        let words = ng_datasource::chunk::le_words(&ng_datasource::decode::decode(job, input).await?);
+                        let counted = if data.memory_bytes > 0 { words.len() * 4 } else { 0 };
+                        if cfg!(feature = "compressed-segmentation") {
+                            let cs = ng_datasource::chunk::CompressedSegmentation::new(words, shape, block.map(|v| v as u32), uint64)?;
+                            data.compressed = Some(std::sync::Arc::new(cs));
+                            data.data = vec![];
+                        }
+                        counted
                     }
                     _ => data.memory_bytes,
                 };
-                // The budget, though, is charged what this viewer holds — the
-                // decoded data. A compressed segmentation's uint64 labels are
-                // ~40× its encoded size: charged that, `systemMemoryLimit`
-                // admits several times the memory it names, past what a 32-bit
-                // wasm module has.
-                let bytes = bytes.max(data.data.len());
+                // The budget, though, is charged what this viewer holds.
+                let bytes = counted.max(data.held_bytes());
                 Ok((data, bytes))
             })
         });
@@ -1309,6 +1377,34 @@ impl Viewer {
                 state
                     .textures
                     .retain(|(s, grid, _), t| t.last_used + 60 > frame && chunks.get(&(id, *s, grid.clone())).is_some());
+            }
+        }
+        self.evict_textures(frame);
+        let t4 = self.chunks.clock.map_or(0.0, |c| c());
+        self.uploads.time_parts([t1 - t0, t2 - t1, t3 - t2, t4 - t3]);
+    }
+
+    /// Keeps the chunk textures within `gpuMemoryLimit`.
+    fn evict_textures(&mut self, frame: u64) {
+        let limit = self.settings.gpu_memory_limit.max(0.0) as usize;
+        let used: usize = self.layers.iter().filter_map(|l| l.render.as_ref()).flat_map(|r| r.textures.values()).map(|t| t.bytes).sum();
+        if used <= limit {
+            return;
+        }
+        let mut held = vec![];
+        let mut sizes = vec![];
+        for (li, layer) in self.layers.iter().enumerate() {
+            let Some(render) = &layer.render else { continue };
+            for (key, t) in &render.textures {
+                held.push((li, key.clone()));
+                sizes.push((t.last_used, t.bytes));
+            }
+        }
+        for i in crate::perf::over_limit(&sizes, limit, frame) {
+            let (li, key) = &held[i];
+            if let Some(render) = &mut self.layers[*li].render {
+                render.textures.remove(key);
+                self.uploads.perf.evicted += 1;
             }
         }
     }
@@ -1631,7 +1727,10 @@ fn upload_slab(
     format: VolumeFormat,
     upload: UploadFn,
     stack_channels: bool,
-) -> GpuVolume {
+    uploads: &mut crate::perf::Uploads,
+    clock: Option<fn() -> f64>,
+) -> (GpuVolume, usize) {
+    let began = clock.map(|c| c());
     let data_type = layer.data_type;
     let source = &layer.scales[draw.scale];
     let rank = chunk.size.len();
@@ -1659,7 +1758,8 @@ fn upload_slab(
         None => (1, 0),
     });
     let elem = data_type.bytes();
-    let short = chunk.data.len() < chunk.size.iter().map(|&s| s as usize).product::<usize>() * elem;
+    let voxels = chunk.voxels();
+    let short = voxels.len() < chunk.size.iter().map(|&s| s as usize).product::<usize>() * elem;
     let count: usize = channels.iter().map(|c| c.extent as usize).product();
     let mut slab = Vec::with_capacity(dims[0].0 * dims[1].0 * dims[2].0 * elem * count);
     for flat in 0..count {
@@ -1679,14 +1779,14 @@ fn upload_slab(
                 // A row along the chunk's contiguous axis: copied whole.
                 if let (Some(o), 1) = (offset, dims[0].1) {
                     let i = o + y * dims[1].1 + z * dims[2].1;
-                    slab.extend_from_slice(&chunk.data[i * elem..(i + dims[0].0) * elem]);
+                    slab.extend_from_slice(&voxels[i * elem..(i + dims[0].0) * elem]);
                     continue;
                 }
                 for x in 0..dims[0].0 {
                     match offset {
                         Some(o) => {
                             let i = o + x * dims[0].1 + y * dims[1].1 + z * dims[2].1;
-                            slab.extend_from_slice(&chunk.data[i * elem..(i + 1) * elem]);
+                            slab.extend_from_slice(&voxels[i * elem..(i + 1) * elem]);
                         }
                         None => slab.extend(std::iter::repeat_n(0u8, elem)),
                     }
@@ -1695,8 +1795,61 @@ fn upload_slab(
         }
     }
     let bytes = upload(data_type, &slab);
+    let size = bytes.len();
     let texture = Data3DTexture::new(dims[0].0 as u32, dims[1].0 as u32, (dims[2].0 * count) as u32, format, bytes);
-    GpuVolume::from_texture(device, queue, &texture)
+    let prepared = clock.map(|c| c());
+    let volume = GpuVolume::from_texture(device, queue, &texture);
+    let done = clock.map(|c| c());
+    let (prep, gpu) = match (began, prepared, done) {
+        (Some(a), Some(b), Some(c)) => (b - a, c - b),
+        _ => (0.0, 0.0),
+    };
+    uploads.uploaded(size, prep, gpu, done);
+    (volume, size)
+}
+
+/// A segmentation chunk kept compressed, uploaded as it is for the shader to
+/// decode (`ng_render::segmentation::compressed_volume`); `None` where it is
+/// not compressed, or shows a dimension the shader does not.
+fn upload_compressed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layer: &VolumeLayer,
+    chunk: &ChunkData,
+    draw: &chunks::ChunkDraw,
+    uploads: &mut crate::perf::Uploads,
+    clock: Option<fn() -> f64>,
+) -> Option<(GpuVolume, usize)> {
+    let cs = chunk.compressed.as_ref()?;
+    if draw.chunk_display_dims.iter().flatten().any(|&c| c >= 3) {
+        return None;
+    }
+    let began = clock.map(|c| c());
+    let source = &layer.scales[draw.scale];
+    let clip = |c: usize| -> u32 {
+        let upper = source.upper_clip_bound.as_ref().map_or(source.spec.upper_voxel_bound[c], |b| b[c]) as f64;
+        let origin = draw.grid[c] as f64 * source.spec.chunk_data_size[c] as f64;
+        ((upper - origin).ceil().max(0.0) as u32).min(chunk.size[c])
+    };
+    let mut fixed = [0u32; 4];
+    for &(c, _, off) in &draw.fixed {
+        if c < 4 {
+            fixed[c] = off;
+        }
+    }
+    let extent = draw.chunk_display_dims.map(|cd| cd.map_or(1, |c| clip(c).max(1)));
+    let texture = ng_render::segmentation::compressed_volume(&cs.words, cs.size, cs.block, cs.uint64, fixed[3] as usize, draw.chunk_display_dims, [fixed[0], fixed[1], fixed[2]], extent)?;
+    let size = texture.data.len();
+    let prepared = clock.map(|c| c());
+    let volume = GpuVolume::from_texture(device, queue, &texture);
+    let done = clock.map(|c| c());
+    let (prep, gpu) = match (began, prepared, done) {
+        (Some(a), Some(b), Some(c)) => (b - a, c - b),
+        _ => (0.0, 0.0),
+    };
+    uploads.uploaded(size, prep, gpu, done);
+    uploads.perf.compressed_uploads += 1;
+    Some((volume, size))
 }
 
 /// An annotation list's styles: being computed, or ready.

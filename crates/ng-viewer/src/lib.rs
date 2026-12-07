@@ -20,6 +20,7 @@ pub mod histogram;
 pub mod host;
 mod legend;
 pub mod playback;
+pub mod perf;
 pub mod prefetch;
 pub mod screenshot;
 pub mod input;
@@ -124,6 +125,10 @@ struct ChunkTexture {
     /// layer drawn, or blended over others).
     bindings: [[Option<SliceBinding>; 2]; 3],
     last_used: u64,
+    /// What it holds on the GPU.
+    bytes: usize,
+    /// It holds compressed segmentation (`LayerState::compressed_pipelines`).
+    compressed: bool,
 }
 
 /// A slice panel as the 3D panel shows it: its index, `invViewMatrix`, and
@@ -375,6 +380,9 @@ pub struct Viewer {
     panels: Vec<(NamedAxes, SlicePanel)>,
     /// Each slice panel's estimate of how the position moves (prefetching).
     velocity: [prefetch::VelocityEstimator; 3],
+    /// How many times closer a host is about to zoom (`scene_set_lookahead`):
+    /// the chunks that view will need load behind every visible one. 1: off.
+    lookahead: f64,
     /// The global coordinate space (`dimensions`), merged from the layers.
     global: CoordinateSpace,
     combiner: CoordinateSpaceCombiner,
@@ -453,11 +461,22 @@ pub struct Viewer {
     /// How segments' meshes and skeletons are drawn: neuroglancer's way by
     /// default; a host drawing many neurons tunes it ([`SceneObjects`]).
     pub objects: SceneObjects,
-    /// Tunes `settings.concurrent_downloads` as the volume chunks download
-    /// (`None`: the number stays as set), and the HTTP retries counted
-    /// before this viewer (`ng_kvstore::retried` is the page's).
+    /// Holds the volume chunks' downloads below
+    /// `settings.concurrent_downloads` while the server pushes back (`None`:
+    /// never). The setting itself stays as set: it is state, and shared.
+    /// With it, the HTTP retries counted before this viewer
+    /// (`ng_kvstore::retried` is the page's).
     pub adaptive_downloads: Option<ng_chunk::Adaptive>,
+    /// Not neuroglancer's (which opens every layer's sources): a layer hidden
+    /// when a state is restored leaves its sources unloaded until it is first
+    /// shown ([`take_shown_deferred`](Self::take_shown_deferred), run by
+    /// `host::Loader::poll`). For a host whose states list many layers off — a
+    /// whole-file source (NIfTI) reads all of it to open. Off: as neuroglancer.
+    pub defer_hidden_sources: bool,
+    /// The sources so held back, per layer.
+    deferred: Vec<PendingSource>,
     retried_base: u64,
+    uploads: perf::Uploads,
     /// Each slice panel's layers as last drawn (a hash of every chunk, rect,
     /// uniform and shader): equal, its colour is still right and is not
     /// drawn again.
@@ -546,6 +565,7 @@ impl Viewer {
             nav: Navigation::new(Arc::new(CoordinateSpace::empty_invalid())),
             panels: NamedAxes::ALL.iter().map(|&a| (a, SlicePanel::new(a))).collect(),
             velocity: std::array::from_fn(|_| prefetch::VelocityEstimator::new()),
+            lookahead: 1.0,
             global: CoordinateSpace::empty_invalid(),
             combiner: CoordinateSpaceCombiner::new(is_global_dimension),
             bind_order: vec![],
@@ -578,7 +598,10 @@ impl Viewer {
             hashes,
             skeletons_counted: 0,
             objects: SceneObjects::default(),
-            adaptive_downloads: None,
+            adaptive_downloads: Some(ng_chunk::Adaptive::new(128, 8, 128)),
+            defer_hidden_sources: false,
+            deferred: vec![],
+            uploads: Default::default(),
             retried_base: ng_kvstore::retried(),
             slice_drawn: [None; 3],
             slice_redraws: 0,
@@ -673,6 +696,14 @@ impl Viewer {
                     pending.push(PendingSource { layer: id, index, url: slot.spec.url.clone() });
                 }
             }
+            // held back: a hidden layer's sources, until it is shown
+            self.deferred.clear();
+            if self.defer_hidden_sources {
+                let hidden: std::collections::HashSet<LayerId> = self.layers.iter().filter(|l| !l.spec.visible).map(|l| l.id).collect();
+                let (later, now): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| hidden.contains(&p.layer));
+                self.deferred = later;
+                pending = now;
+            }
             // `markLoading`: dimensions stay while sources load.
             for _ in &pending {
                 self.combiner.retain();
@@ -717,9 +748,34 @@ impl Viewer {
         self.chunks.poll() | self.meshes.poll() | self.skeletons.poll() | self.annotation_cells.poll() | self.annotations_by_id.poll() | self.manifests.poll() | self.fragments.poll() | self.poll_pick() | self.poll_styles()
     }
 
-    /// Whether chunks are still loading.
+    /// What loading and frames have cost so far.
+    pub fn perf(&self) -> perf::Perf {
+        self.uploads.perf
+    }
+
+    /// Whether chunks are still loading, or waiting to upload.
+    /// The held-back sources ([`defer_hidden_sources`](Self::defer_hidden_sources))
+    /// of layers shown since: to load now, as [`restore_state`](Self::restore_state)'s.
+    pub fn take_shown_deferred(&mut self) -> Vec<PendingSource> {
+        if self.deferred.is_empty() {
+            return vec![];
+        }
+        let shown: std::collections::HashSet<LayerId> = self.layers.iter().filter(|l| l.spec.visible).map(|l| l.id).collect();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred).into_iter().partition(|p| shown.contains(&p.layer));
+        self.deferred = later;
+        for _ in &now {
+            self.combiner.retain();
+        }
+        now
+    }
+
+    /// Whether layer `id`'s sources are held back until it is shown.
+    pub fn is_deferred(&self, id: LayerId) -> bool {
+        self.deferred.iter().any(|p| p.layer == id)
+    }
+
     pub fn is_loading(&self) -> bool {
-        self.chunks.in_flight() + self.meshes.in_flight() + self.skeletons.in_flight() + self.annotation_cells.in_flight() + self.annotations_by_id.in_flight() + self.manifests.in_flight() + self.fragments.in_flight() > 0
+        self.uploads.deferred || self.chunks.in_flight() + self.meshes.in_flight() + self.skeletons.in_flight() + self.annotation_cells.in_flight() + self.annotations_by_id.in_flight() + self.manifests.in_flight() + self.fragments.in_flight() > 0
     }
 
     /// The volume chunks' download totals (`ng_chunk::DownloadStats`), and
@@ -823,6 +879,13 @@ impl Viewer {
     /// Times chunk downloads by `clock` (milliseconds), for their latency.
     pub fn set_clock(&mut self, clock: fn() -> f64) {
         self.chunks.clock = Some(clock);
+        // Failed downloads of every kind heal by it.
+        self.meshes.clock = Some(clock);
+        self.skeletons.clock = Some(clock);
+        self.annotation_cells.clock = Some(clock);
+        self.annotations_by_id.clock = Some(clock);
+        self.manifests.clock = Some(clock);
+        self.fragments.clock = Some(clock);
     }
 
     /// Dimension `dim`'s playback, if enabled.

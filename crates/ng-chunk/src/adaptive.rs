@@ -21,9 +21,9 @@
 //! window after adds an eighth back. Windows of ~¾ s, counted only while
 //! chunks wait for a slot or fail (else the number limits nothing).
 //!
-//! `Viewer::settings.adaptive_downloads` runs one over the volume chunks'
-//! downloads, its pushback the chunks that failed and the HTTP requests
-//! retried (`ng_kvstore::retried`).
+//! `Viewer::adaptive_downloads` runs one over the volume chunks' downloads,
+//! its pushback the chunks that failed and the HTTP requests retried
+//! (`ng_kvstore::retried`); `concurrentDownloads` stays the limit above it.
 
 use crate::DownloadStats;
 

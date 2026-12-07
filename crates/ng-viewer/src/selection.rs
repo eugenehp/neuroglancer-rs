@@ -333,7 +333,7 @@ impl Viewer {
             let vertex_count = mesh.positions.len() / 3;
             let interval = ((vertex_count as f64 / 100_000.0).floor() as usize).max(1);
             let mut best: Option<(f64, [f32; 3])> = None;
-            for v in mesh.positions.chunks_exact(3).step_by(interval) {
+            for v in mesh.positions.as_chunks::<3>().0.iter().step_by(interval) {
                 let d: f64 = (0..3).map(|j| (v[j] as f64 - near.get(j).copied().unwrap_or(0.0)).powi(2)).sum();
                 if best.is_none_or(|(b, _)| d < b) {
                     best = Some((d, [v[0], v[1], v[2]]));

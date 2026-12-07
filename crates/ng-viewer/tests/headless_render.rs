@@ -235,11 +235,14 @@ fn hemibrain_sharded_precomputed_over_gcs() {
 #[test]
 fn sharded_zarr_3d() {
     // 5×7×3 uint16 in 4×6×2 shards of 2×3×1 sub-chunks, some never written.
-    check_url(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../exg/crates/exg-zarr/tests/fixtures/codecs/v3_shard_end_u16.zarr"),
-        "shard_end_u16",
-        0.02,
-    );
+    // zarr-codec's own fixture, from a checkout of it beside this one: skipped
+    // without it, as in ng-datasource's `tests/chunks.rs`.
+    let url = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../zarr-codec-rs/tests/fixtures/codecs/v3_shard_end_u16.zarr");
+    if !std::path::Path::new(url).exists() {
+        eprintln!("skipped: no zarr-codec checkout at {url}");
+        return;
+    }
+    check_url(url, "shard_end_u16", 0.02);
 }
 
 /// Viewer state with two layers (`tests/fixtures`, written by tensorstore):
@@ -356,6 +359,14 @@ fn check_two_layer_state(layout: &str, stem: &str) {
         if [75, 106, 44].contains(&id) { 0.6 } else { 0.0 }
     });
     eprintln!("{stem}: {checked} pixels, {both} with both layers, {mismatched} off; {}", out.display());
+    // Its segmentation is raw uint32, which neuroglancer transcodes: drawn
+    // from compressed segmentation, decoded in the shader.
+    let perf = viewer.perf();
+    if cfg!(feature = "compressed-segmentation") {
+        assert!(perf.compressed_uploads > 0 && perf.compressed_uploads <= perf.uploads, "{perf:?}");
+    } else {
+        assert_eq!(perf.compressed_uploads, 0, "{perf:?}");
+    }
     assert!(both >= 100, "too few pixels with both layers ({both}/{checked})");
     assert_eq!(mismatched, 0);
 }
@@ -534,7 +545,7 @@ fn screenshots_render_the_panels_scaled() {
     assert_eq!((info.width, info.height), (2 * w, 2 * h));
     // The image is there: not all one colour.
     let first = &buf[..4];
-    assert!(buf.chunks_exact(4).any(|p| p != first));
+    assert!(buf.as_chunks::<4>().0.iter().any(|p| p != first));
 }
 
 /// A user shader: one written as the default is (but not its text) draws
@@ -590,7 +601,7 @@ fn user_shaders_compile_and_draw() {
     assert_eq!(error, None);
     assert!(colored != default);
     // Some pixel is coloured (not grey) where there is data.
-    assert!(colored.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2]));
+    assert!(colored.as_chunks::<4>().0.iter().any(|p| p[0] != p[1] || p[1] != p[2]));
     // A `select` of strings: gray by default, as the default draws; "jet"
     // as the colormap shader draws.
     let select = "#uicontrol invlerp normalized\n#uicontrol string_t mode select(options=[\"gray\", \"jet\"])\nvoid main() {\n  if (mode == \"jet\") { emitRGB(colormapJet(normalized())); } else { emitGrayscale(normalized()); }\n}\n";
@@ -628,7 +639,7 @@ fn user_shaders_compile_and_draw() {
         render_loaded(&mut viewer, &view);
         readback::texture_bytes(&device, &queue, &target)
     };
-    let diff: Vec<usize> = broken.chunks_exact(4).zip(default.chunks_exact(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+    let diff: Vec<usize> = broken.as_chunks::<4>().0.iter().zip(default.as_chunks::<4>().0.iter()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
     assert!(diff.is_empty(), "the default drawn instead: {} differ, first at {:?}: {:?} vs {:?}", diff.len(), diff.first().map(|i| (i % W as usize, i / W as usize)), diff.first().map(|i| &broken[i * 4..i * 4 + 4]), diff.first().map(|i| &default[i * 4..i * 4 + 4]));
 }
 
@@ -698,7 +709,7 @@ fn mesh_render_check(fixture: &str, subsource: &str, alpha: f64) {
     if alpha == 1.0 && !fixture.ends_with("_sharded") {
         // Picked in 3D (`completePickRequest`): over a pixel the object
         // covers, the layer's value is segment 75 and the position is on it.
-        let k = with.chunks_exact(4).zip(without.chunks_exact(4)).position(|(a, b)| a != b).unwrap();
+        let k = with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0.iter()).position(|(a, b)| a != b).unwrap();
         let (x, y) = ((k as u32 % W) as f64 + 0.5, (k as u32 / W) as f64 + 0.5);
         let mut viewer = Viewer::new(device.clone(), queue.clone(), FORMAT, W, H, 1.0, Arc::new(ThreadPool::new(2)), Arc::new(|| {}));
         viewer.open_state(&state(true)).unwrap();
@@ -719,7 +730,7 @@ fn mesh_render_check(fixture: &str, subsource: &str, alpha: f64) {
         // Within the volume (20 × 15 × 10 voxels).
         assert!(position.iter().zip([20.0, 15.0, 10.0]).all(|(p, n)| (-0.5..n + 0.5).contains(p)), "{fixture}: {position:?}");
     }
-    let changed: Vec<&[u8]> = with.chunks_exact(4).zip(without.chunks_exact(4)).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+    let changed: Vec<&[u8; 4]> = with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
     let least = if subsource == "mesh" { 100 } else { 10 };
     assert!(changed.len() > least, "{fixture}: the {subsource} cover some pixels ({})", changed.len());
     // Each a lit shade of the segment's colour: `(|n·l| + 0.2) · colour`.
@@ -770,7 +781,7 @@ fn images_are_volume_rendered() {
     };
     let on = render("on");
     let off = render("off");
-    let changed: Vec<&[u8]> = on.chunks_exact(4).zip(off.chunks_exact(4)).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+    let changed: Vec<&[u8; 4]> = on.as_chunks::<4>().0.iter().zip(off.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
     assert!(changed.len() > 1000, "the volume covers some pixels ({})", changed.len());
     // Grey: the default shader's `emitGrayscale`.
     assert!(changed.iter().all(|p| p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1), "grey");

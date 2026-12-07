@@ -162,7 +162,7 @@ pub(crate) async fn read_tile(source: &VolumeSource, p: &ChunkParams, grid: &[u6
     let numel: usize = size.iter().map(|&s| s as usize).product();
     let key = format!("{}_{}.{}", grid[0], grid[1], p.format);
     let Some(bytes) = p.location.read(&key, ByteRange::Full).await? else {
-        return Ok(ChunkData { origin, size, data: vec![0; numel], memory_bytes: 0 });
+        return Ok(ChunkData { origin, size, view: None, compressed: None, data: vec![0; numel], memory_bytes: 0 });
     };
     let (tw, th, planar) = match p.encoding {
         Encoding::Png => {
@@ -215,7 +215,7 @@ pub(crate) async fn read_tile(source: &VolumeSource, p: &ChunkParams, grid: &[u6
         }
     }
     // Its buffer is the whole tile's.
-    Ok(ChunkData { origin, size, data, memory_bytes: t2 * 3 })
+    Ok(ChunkData { origin, size, view: None, data, memory_bytes: t2 * 3, compressed: None })
 }
 
 #[cfg(test)]

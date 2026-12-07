@@ -218,7 +218,7 @@ impl Viewer {
                 let (display, segments) = state::segmentation_settings(&layer.spec.json)?;
                 let ids: Vec<u64> = segments.iter().filter(|&&(_, visible)| visible).map(|&(id, _)| id).collect();
                 let mut set = VisibleSet::new(&self.device);
-                set.set(&self.device, &self.queue, &ids);
+                set.set_with_colors(&self.device, &self.queue, &ids, &state::segment_colors(&layer.spec.json));
                 visible = Some((set, 0));
                 LayerKind::Segmentation(display)
             }
@@ -235,7 +235,10 @@ impl Viewer {
                 true,
             ),
         };
-        let mut state = LayerState { source_index, layer: volume, kind, pipelines, textures: HashMap::new(), visible, epoch: crate::managed_layer::next_epoch(), shader: None, volume: None };
+        let compressed_pipelines = (cfg!(feature = "compressed-segmentation") && matches!(kind, LayerKind::Segmentation(_))).then(|| {
+            LayerPipelines::new(&self.device, ng_render::segmentation::sample(), &ng_render::segmentation::compressed_segmentation_wgsl(), true)
+        });
+        let mut state = LayerState { source_index, layer: volume, kind, pipelines, compressed_pipelines, textures: HashMap::new(), visible, epoch: crate::managed_layer::next_epoch(), shader: None, volume: None };
         layer.shader_error = state.update_shader(&self.device, &layer.spec.json);
         layer.render = Some(state);
         Ok(())
@@ -274,6 +277,10 @@ impl Viewer {
                 }
             },
         }
+        if key == "segmentColors" {
+            self.refresh_segments(layer);
+        }
+        let Some(l) = self.layers.get_mut(layer) else { return };
         let json = l.spec.json.clone();
         if let (Some(render), "shader" | "shaderControls") = (&mut l.render, key) {
             l.shader_error = render.update_shader(&self.device, &json);
@@ -492,8 +499,8 @@ impl Viewer {
         Some(unique)
     }
 
-    /// A segmentation layer's visible segments changed in its spec
-    /// (`segments`): rebuilds the set it draws with.
+    /// A segmentation layer's visible segments or stated colours changed in
+    /// its spec (`segments`, `segmentColors`): rebuilds the set it draws with.
     pub fn refresh_segments(&mut self, layer: usize) {
         let (device, queue) = (self.device.clone(), self.queue.clone());
         let Some(l) = self.layers.get_mut(layer) else { return };
@@ -501,7 +508,7 @@ impl Viewer {
         let Some(render) = l.render.as_mut() else { return };
         if let Some((set, _)) = &mut render.visible {
             let ids: Vec<u64> = segments.iter().filter(|s| s.1).map(|s| s.0).collect();
-            set.set(&device, &queue, &ids);
+            set.set_with_colors(&device, &queue, &ids, &state::segment_colors(&l.spec.json));
         }
     }
 

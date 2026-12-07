@@ -117,13 +117,13 @@ impl SkeletonDraw {
         let clips: Vec<[f64; 4]> = self
             .data
             .positions
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|p| {
                 let d = ng_core::glm::vec4_transform_mat4([p[0] as f64, p[1] as f64, p[2] as f64, 1.0], m);
                 to_clip([d[0], d[1], d[2]])
             })
             .collect();
-        for e in self.data.indices.chunks_exact(2) {
+        for e in self.data.indices.as_chunks::<2>().0.iter() {
             let (Some(&a), Some(&b)) = (clips.get(e[0] as usize), clips.get(e[1] as usize)) else { continue };
             lines.push(ng_render::annotations::Line { a, b, width: self.width, feather, color: self.color, color_b: self.color, pick: 0 });
         }
@@ -148,7 +148,7 @@ pub(crate) fn thin_skeleton(d: &ng_datasource::skeleton::SkeletonData, max_edges
     let edges = d.indices.len() / 2;
     let every = edges.div_ceil(max_edges.max(1)).max(1);
     let mut adj: Vec<Vec<u32>> = vec![vec![]; n];
-    for e in d.indices.chunks_exact(2) {
+    for e in d.indices.as_chunks::<2>().0.iter() {
         let (a, b) = (e[0] as usize, e[1] as usize);
         if a < n && b < n && a != b {
             adj[a].push(b as u32);

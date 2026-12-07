@@ -5,7 +5,7 @@
 //! count, `[x, y, z]` float32 positions, `u32` edge index pairs and each
 //! attribute's values (little-endian).
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 use crate::precomputed::ShardingParameters;
@@ -100,27 +100,11 @@ pub fn parse_info(v: &Value) -> Result<SkeletonInfo> {
     })
 }
 
-/// `decodeSkeletonChunk`.
+/// `decodeSkeletonChunk` (`precomputed::skeleton`).
 pub fn decode(bytes: &[u8], attributes: &[VertexAttribute]) -> Result<SkeletonData> {
-    ensure!(bytes.len() >= 8, "skeleton too short");
-    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    let (nv, ne) = (u32_at(0) as usize, u32_at(4) as usize);
-    let mut offset = 8 + nv * 12;
-    let edges_end = offset + ne * 8;
-    if bytes.len() < edges_end {
-        bail!("skeleton of {} bytes does not hold {nv} vertices and {ne} edges", bytes.len());
-    }
-    let positions = bytes[8..offset].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let indices: Vec<u32> = bytes[offset..edges_end].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    offset = edges_end;
-    let mut values = vec![];
-    for a in attributes {
-        let n = a.data_type.bytes() * a.num_components * nv;
-        let data = bytes.get(offset..offset + n).with_context(|| format!("skeleton attribute {:?} truncated", a.id))?;
-        values.push(data.to_vec());
-        offset += n;
-    }
-    Ok(SkeletonData { positions, indices, attributes: values })
+    let sizes: Vec<usize> = attributes.iter().map(|a| a.data_type.bytes() * a.num_components).collect();
+    let s = precomputed::skeleton::Skeleton::from_bytes(bytes, &sizes)?;
+    Ok(SkeletonData { positions: s.positions.concat(), indices: s.edges.concat(), attributes: s.attributes })
 }
 
 /// `PrecomputedSkeletonSource.download` (`fetchByUint64`): `None` where the

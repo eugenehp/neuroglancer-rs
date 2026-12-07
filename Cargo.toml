@@ -6,6 +6,7 @@ members = [
     "crates/ng-datasource",
     "crates/ng-kvstore",
     "crates/ng-render",
+    "crates/ng-slice",
     "crates/ng-viewer",
     "crates/ng-ui",
     "crates/ng-native",
@@ -16,8 +17,9 @@ members = [
 [workspace.package]
 version = "0.0.2"
 edition = "2021"
-# threers requires 1.87 (wgpu 30).
-rust-version = "1.87"
+# threers requires 1.87 (wgpu 30), the locked `icu_*` crates (through `url`)
+# 1.88, and nifti-formats 1.91.
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 authors = ["Eugene Hauptmann"]
 repository = "https://github.com/eugenehp/neuroglancer-rs"
@@ -26,25 +28,25 @@ homepage = "https://eugenehp.github.io/neuroglancer-rs/"
 publish = false
 
 [workspace.dependencies]
-# Rendering engine and file decoders (NIfTI parsing, and Zarr/N5 codecs from
-# `exg_zarr::codec`), from crates.io. To work on threers alongside, add
+# Neuroglancer's precomputed formats, a bigneuro crate
+precomputed = { path = "../precomputed-rs", version = "0.1" }
+# Rendering engine, from crates.io. To work on threers alongside, add
 # `[patch.crates-io] threers = { path = "../threers" }`; its version must
 # match the requirement here, or cargo quietly ignores the patch.
-threers = { version = "0.0.10", default-features = false }
-exg-nifti = "0.0.1"
-exg-zarr = "0.0.1"
+threers = { version = "0.1.0", default-features = false }
+# NIfTI headers and Zarr/N5 chunk codecs, bigneuro crates beside this one
+nifti-formats = { path = "../nifti-formats-rs", version = "0.1" }
+zarr-codec = { path = "../zarr-codec-rs", version = "0.1" }
 
 # Must match threers' versions: they share the device, queue and window.
 wgpu = "30"
-winit = "0.29"
+winit = "0.30"
 pollster = "0.3"
 
 anyhow = "1"
 bytemuck = { version = "1.16", features = ["derive"] }
-glam = "0.29"
 log = "0.4"
 env_logger = "0.11"
-serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: parse numbers correctly rounded, as JavaScript does. The
 # default parser can land an ulp off, and viewer state is mostly numbers.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -58,12 +60,16 @@ web-sys = "0.3"
 
 ng-chunk = { path = "crates/ng-chunk" }
 ng-core = { path = "crates/ng-core" }
-ng-datasource = { path = "crates/ng-datasource" }
-ng-kvstore = { path = "crates/ng-kvstore" }
+# Without their own default features, so that `neuroglancer`'s decide them
+# (see its `[features]`).
+ng-datasource = { path = "crates/ng-datasource", default-features = false }
+# graviola's cryptography for https by default (x86-64, aarch64); add
+# `neuroglancer/tls-rustcrypto` for other targets
+ng-kvstore = { path = "crates/ng-kvstore", default-features = false, features = ["tls-graviola"] }
 ng-render = { path = "crates/ng-render" }
-ng-viewer = { path = "crates/ng-viewer" }
+ng-viewer = { path = "crates/ng-viewer", default-features = false }
 ng-ui = { path = "crates/ng-ui" }
-neuroglancer = { path = "crates/neuroglancer" }
+neuroglancer = { path = "crates/neuroglancer", default-features = false }
 
 [profile.release-wasm]
 inherits = "release"
@@ -71,6 +77,12 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# The decoders: `z` does not vectorise loops, so without this `simd128`
+# (`.cargo/config.toml`) has little to work with. A 64³ JPEG chunk in wasm:
+# 10.1 ms, 9.0 with `simd128`, 7.5 with this too, for 20 KB more gzipped.
+[profile.release-wasm.package.ng-datasource]
+opt-level = 3
 
 # Optimized even in dev builds (debug info kept): the dependencies (threers,
 # wgpu, naga, the codecs; unoptimized shader compilation alone makes startup

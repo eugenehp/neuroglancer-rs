@@ -237,6 +237,11 @@ impl crate::Viewer {
     /// Sets the cross-sections' scale (`crossSectionScale`: global units per
     /// slice pixel). A host whose camera zooms in on the slices sets it
     /// smaller, so the data streams in at the resolution the screen shows.
+    pub fn scene_set_lookahead(&mut self, factor: f64) {
+        self.lookahead = if factor.is_finite() { factor.max(1.0) } else { 1.0 };
+    }
+
+    /// Sets the cross-sections' scale (see `scene_zoom`).
     pub fn scene_set_zoom(&mut self, units_per_pixel: f64) -> bool {
         if !(units_per_pixel.is_finite() && units_per_pixel > 0.0) {
             return false;
@@ -399,7 +404,7 @@ impl crate::Viewer {
             };
             let positions = d
                 .positions
-                .chunks_exact(3)
+                .as_chunks::<3>().0.iter()
                 .flat_map(|v| -> [f64; 3] {
                     let p = [v[0] as f64, v[1] as f64, v[2] as f64];
                     std::array::from_fn(|r| (model[r] as f64 * p[0] + model[4 + r] as f64 * p[1] + model[8 + r] as f64 * p[2] + model[12 + r] as f64) * scales[r])
@@ -446,7 +451,7 @@ impl crate::Viewer {
             };
             let positions = d
                 .positions
-                .chunks_exact(3)
+                .as_chunks::<3>().0.iter()
                 .flat_map(|v| -> [f32; 3] {
                     let p = [v[0] as f64, v[1] as f64, v[2] as f64];
                     std::array::from_fn(|r| (m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r]) as f32)
@@ -488,14 +493,14 @@ impl crate::Viewer {
             if data.num_vertices() == 0 {
                 continue;
             }
-            let positions = data.positions.chunks_exact(3).flat_map(|v| phys(&model, [v[0] as f64, v[1] as f64, v[2] as f64])).collect();
+            let positions = data.positions.as_chunks::<3>().0.iter().flat_map(|v| phys(&model, [v[0] as f64, v[1] as f64, v[2] as f64])).collect();
             let radius = source
                 .info
                 .vertex_attributes
                 .iter()
                 .position(|a| a.id == "radius" && a.num_components == 1 && a.data_type == ng_core::DataType::Float32)
                 .and_then(|i| data.attributes.get(i))
-                .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>())
+                .map(|b| b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>())
                 .filter(|r| r.len() == data.num_vertices())
                 .unwrap_or_default();
             return Some(SegmentGraph { positions, edges: data.indices.clone(), skeleton: true, radius });
@@ -522,7 +527,7 @@ impl crate::Viewer {
             let Some(model) = crate::render::mesh_model_matrix(&state.layer, &source.to_model, &info) else { continue };
             if source.multiscale.is_none() {
                 if let Some(mesh) = self.meshes.get(&(managed.id, k, id)) {
-                    for v in mesh.positions.chunks_exact(3) {
+                    for v in mesh.positions.as_chunks::<3>().0.iter() {
                         points.extend(phys(&model, [v[0] as f64, v[1] as f64, v[2] as f64]));
                     }
                 }
@@ -559,7 +564,7 @@ impl crate::Viewer {
                 let o = &manifest.octree[row * 5..row * 5 + 3];
                 let origin: [f64; 3] = std::array::from_fn(|i| manifest.grid_origin[i] as f64 + o[i] as f64 * manifest.chunk_shape[i] as f64 * scale + manifest.vertex_offsets[l as usize * 3 + i] as f64);
                 let shape: [f64; 3] = std::array::from_fn(|i| manifest.chunk_shape[i] as f64 * scale);
-                for v in fragment.positions.chunks_exact(3) {
+                for v in fragment.positions.as_chunks::<3>().0.iter() {
                     points.extend(phys(&model, std::array::from_fn(|i| origin[i] + shape[i] * v[i] as f64)));
                 }
             }
@@ -569,7 +574,7 @@ impl crate::Viewer {
         }
         let n = points.len() / 3;
         let step = n.div_ceil(max_points.max(1));
-        let positions = if step > 1 { points.chunks_exact(3).step_by(step).flatten().copied().collect() } else { points };
+        let positions = if step > 1 { points.as_chunks::<3>().0.iter().step_by(step).flatten().copied().collect() } else { points };
         Some(SegmentGraph { positions, edges: vec![], skeleton: false, radius: vec![] })
     }
 }
@@ -583,6 +588,7 @@ pub(crate) struct Composite {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    nearest: wgpu::Sampler,
 }
 
 const COMPOSITE_SHADER: &str = r#"
@@ -591,6 +597,7 @@ struct U { size: vec2<f32>, srgb_target: f32, on_top: f32, ng_nf: vec2<f32>, hos
 @group(0) @binding(1) var ng_depth: NG_DEPTH_TYPE;
 @group(0) @binding(2) var scene_depth: SCENE_DEPTH_TYPE;
 @group(0) @binding(3) var<uniform> u: U;
+@group(0) @binding(4) var nearest: sampler;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -642,17 +649,25 @@ impl Composite {
 
     /// `webgl`: wgpu's GL backend, where naga cannot translate `textureLoad`
     /// from a depth texture to GLSL — the depths are bound as plain float
-    /// textures there (`texelFetch`, the depth in .x).
+    /// textures there, the depth in .x. And read through a nearest sampler:
+    /// GLES counts a depth texture left at its default (linear) filtering
+    /// incomplete, and a `texelFetch` from it reads 0 — every pixel then lay
+    /// behind the host's surfaces, and nothing was drawn.
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, webgl: bool) -> Self {
         let multisampled = samples > 1;
-        let (ng_type, ng_load) = if webgl { ("texture_2d<f32>", "textureLoad(ng_depth, q, 0).x") } else { ("texture_depth_2d", "textureLoad(ng_depth, q, 0)") };
+        let (ng_type, ng_load) = if webgl { ("texture_2d<f32>", "textureSampleLevel(ng_depth, nearest, (vec2<f32>(q) + 0.5) / vec2<f32>(textureDimensions(ng_depth)), 0.0).x") } else { ("texture_depth_2d", "textureLoad(ng_depth, q, 0)") };
         let scene_type = match (webgl, multisampled) {
             (true, true) => "texture_multisampled_2d<f32>",
             (true, false) => "texture_2d<f32>",
             (false, true) => "texture_depth_multisampled_2d",
             (false, false) => "texture_depth_2d",
         };
-        let scene_load = if webgl { "textureLoad(scene_depth, p, 0).x" } else { "textureLoad(scene_depth, p, 0)" };
+        let scene_load = match (webgl, multisampled) {
+            // GLES 3.0 has no multisampled sampling at all
+            (true, true) => "textureLoad(scene_depth, p, 0).x",
+            (true, false) => "textureSampleLevel(scene_depth, nearest, (vec2<f32>(p) + 0.5) / vec2<f32>(textureDimensions(scene_depth)), 0.0).x",
+            (false, _) => "textureLoad(scene_depth, p, 0)",
+        };
         let source = COMPOSITE_SHADER
             .replace("NG_DEPTH_TYPE", ng_type)
             .replace("NG_DEPTH_LOAD", ng_load)
@@ -678,6 +693,7 @@ impl Composite {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ng scene composite"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
@@ -698,7 +714,8 @@ impl Composite {
             cache: None,
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ng scene composite"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { format, samples, pipeline, layout, uniforms }
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ng scene composite"), ..Default::default() });
+        Self { format, samples, pipeline, layout, uniforms, nearest }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -720,6 +737,7 @@ impl Composite {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output.depth) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene_depth) },
                 wgpu::BindGroupEntry { binding: 3, resource: self.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.nearest) },
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ng scene composite") });

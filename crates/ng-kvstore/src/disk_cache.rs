@@ -4,7 +4,8 @@
 //! data changed on the server since it was cached is served as cached;
 //! "not found" answers are never kept, so data written since shows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::ByteRange;
@@ -14,6 +15,8 @@ struct DiskCache {
     max_bytes: u64,
     /// Bytes in the directory, as counted when it was opened and since.
     used: u64,
+    /// A thread is trimming: the rest carry on.
+    trimming: bool,
 }
 
 /// Default size: 10 GB.
@@ -33,41 +36,61 @@ fn open(dir: PathBuf, max_bytes: u64) -> Option<DiskCache> {
         return None;
     }
     let used = std::fs::read_dir(&dir).map_or(0, |entries| entries.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum());
-    Some(DiskCache { dir, max_bytes, used })
+    Some(DiskCache { dir, max_bytes, used, trimming: false })
 }
 
 /// Keeps remote reads in `dir` (at most `max_bytes`, the least recently
-/// written going first), and serves them from there; `None`: no cache.
+/// used going first), and serves them from there; `None`: no cache.
 pub fn set_disk_cache(dir: Option<PathBuf>, max_bytes: Option<u64>) {
     *state().lock().unwrap() = dir.and_then(|d| open(d, max_bytes.unwrap_or(DEFAULT_MAX_BYTES)));
 }
 
-/// The cached bytes of a read, if cached.
+/// The cached bytes of a read, if cached. A hit counts as a use, so what is
+/// still read stays when the cache trims.
 pub(crate) fn get(name: &str, range: ByteRange) -> Option<Vec<u8>> {
     let path = state().lock().unwrap().as_ref()?.dir.join(crate::cache_key(name, range));
-    std::fs::read(path).ok()
+    let bytes = std::fs::read(&path).ok()?;
+    if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    Some(bytes)
 }
 
-/// Keeps a read's bytes.
+/// Keeps a read's bytes. The files are written with the lock released: every
+/// I/O thread comes through here, and a write must not hold up the rest.
 pub(crate) fn put(name: &str, range: ByteRange, bytes: &[u8]) {
-    let mut guard = state().lock().unwrap();
-    let Some(cache) = guard.as_mut() else { return };
-    let path = cache.dir.join(crate::cache_key(name, range));
+    static TEMP: AtomicU64 = AtomicU64::new(0);
+    let Some(path) = state().lock().unwrap().as_ref().map(|c| c.dir.join(crate::cache_key(name, range))) else { return };
     // Written whole, then renamed into place: a reader never sees half.
-    let temp = path.with_extension(format!("tmp{}", std::process::id()));
+    let temp = path.with_extension(format!("tmp{}-{}", std::process::id(), TEMP.fetch_add(1, Ordering::Relaxed)));
+    let replaced = std::fs::metadata(&path).map_or(0, |m| m.len());
     if std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path)).is_err() {
         let _ = std::fs::remove_file(&temp);
         return;
     }
-    cache.used += bytes.len() as u64;
-    if cache.used > cache.max_bytes {
-        trim(cache);
+    let (dir, max_bytes) = {
+        let mut guard = state().lock().unwrap();
+        let Some(cache) = guard.as_mut() else { return };
+        cache.used = (cache.used + bytes.len() as u64).saturating_sub(replaced);
+        if cache.used <= cache.max_bytes || cache.trimming {
+            return;
+        }
+        cache.trimming = true;
+        (cache.dir.clone(), cache.max_bytes)
+    };
+    let used = trim(&dir, max_bytes);
+    if let Some(cache) = state().lock().unwrap().as_mut() {
+        cache.trimming = false;
+        if cache.dir == dir {
+            cache.used = used;
+        }
     }
 }
 
-/// Deletes the oldest files until the cache is at 90 % of its size.
-fn trim(cache: &mut DiskCache) {
-    let Ok(entries) = std::fs::read_dir(&cache.dir) else { return };
+/// Deletes the least recently used files until `dir` is at 90 % of
+/// `max_bytes`; returns the bytes left.
+fn trim(dir: &Path, max_bytes: u64) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
@@ -77,7 +100,7 @@ fn trim(cache: &mut DiskCache) {
         .collect();
     files.sort();
     let mut used: u64 = files.iter().map(|f| f.1).sum();
-    let target = cache.max_bytes / 10 * 9;
+    let target = max_bytes / 10 * 9;
     for (_, len, path) in files {
         if used <= target {
             break;
@@ -86,7 +109,7 @@ fn trim(cache: &mut DiskCache) {
             used -= len;
         }
     }
-    cache.used = used;
+    used
 }
 
 #[cfg(test)]
@@ -111,6 +134,18 @@ mod tests {
         put("gs://b/z", range, &[2; 40]);
         assert_eq!(get("gs://b/x", range), None);
         assert_eq!(get("gs://b/z", range), Some(vec![2; 40]));
+        // Read since, y outlives z, written after it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(get("gs://b/y", range), Some(vec![1; 40]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put("gs://b/w", range, &[3; 40]);
+        assert_eq!(get("gs://b/z", range), None);
+        assert_eq!(get("gs://b/y", range), Some(vec![1; 40]));
+        // Written again, an entry is not counted twice.
+        for _ in 0..5 {
+            put("gs://b/w", range, &[3; 40]);
+        }
+        assert_eq!(get("gs://b/y", range), Some(vec![1; 40]));
         set_disk_cache(None, None);
         assert_eq!(get("gs://b/z", range), None);
         let _ = std::fs::remove_dir_all(&dir);

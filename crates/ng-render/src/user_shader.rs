@@ -1234,13 +1234,15 @@ pub enum VolumeMode {
 /// colour and `1 − depth`, with the intensity as its depth.
 pub fn compile_volume_rendering_mode(t: DataType, parsed: &ParsedShader, values: &[ControlValue], extents: &[u32], mode: VolumeMode) -> Result<CompiledShader, CompileError> {
     parsed.check()?;
+    let (decode, decoder) = crate::image::voxel_decoder(t);
     let source = glsl_for(t, parsed, values, extents, true);
     let wgsl = fragment_to_wgsl(parsed, &source)?;
     let wgsl = with_body(&without_entry_point(&wgsl), "fn ng_lut(", "let w = i32(textureDimensions(slice_lookup).x);\n    let j = i + 0;\n    return textureLoad(slice_lookup, vec2<i32>(j % w, j / w), 0).r;");
-    let wgsl = with_body(&wgsl, "fn ng_fetch(", "let j = i + 0;\n    return textureLoad(volume, ng_voxel + vec3<i32>(0, 0, j * ng_depth), 0);");
+    let wgsl = with_body(&wgsl, "fn ng_fetch(", &format!("let j = i + 0;\n    return {decode}(textureLoad(volume, ng_voxel + vec3<i32>(0, 0, j * ng_depth), 0));"));
     let n = uniforms(parsed, t, values, 0.0).len();
     let (sample, scalar, raw) = match t {
         DataType::Uint32 | DataType::Int32 | DataType::Uint64 => (VolumeSample::Uint, "u32", "ng_raw_u"),
+        DataType::Int8 | DataType::Uint16 | DataType::Int16 => (VolumeSample::Uint, "u32", "ng_raw_f"),
         _ => (VolumeSample::Float, "f32", "ng_raw_f"),
     };
     let channels = extents.iter().map(|&e| e.max(1)).product::<u32>();
@@ -1359,7 +1361,7 @@ fn fs_volume(in : VolumeOut) -> {fs_out} {{
         }}
         let in_chunk = position - vr.translation.xyz;
         ng_voxel = clamp(vec3<i32>(floor(in_chunk)), vec3<i32>(0), extent - vec3<i32>(1));
-        {raw} = textureLoad(volume, ng_voxel, 0);
+        {raw} = {decode}(textureLoad(volume, ng_voxel, 0));
 {step_body}
     }}
 {fs_return}
@@ -1384,7 +1386,7 @@ fn fs_volume(in : VolumeOut) -> {fs_out} {{
         },
     );
     let texels = uniform_bits(parsed, t, values, 0.0).len();
-    Ok(CompiledShader { sample, wgsl: module, uniforms: n, texels })
+    Ok(CompiledShader { sample, wgsl: format!("{decoder}{module}"), uniforms: n, texels })
 }
 
 /// The variable `ng_value` reads: integer types of 32 bits and more come
@@ -1402,13 +1404,15 @@ fn raw_name(t: DataType) -> &'static str {
 /// their count).
 pub fn compile_with_channels(t: DataType, parsed: &ParsedShader, values: &[ControlValue], extents: &[u32]) -> Result<CompiledShader, CompileError> {
     parsed.check()?;
+    let (decode, decoder) = crate::image::voxel_decoder(t);
     let source = glsl_with_channels(t, parsed, values, extents);
     let wgsl = fragment_to_wgsl(parsed, &source)?;
     let wgsl = with_body(&without_entry_point(&wgsl), "fn ng_lut(", "let w = i32(textureDimensions(slice_lookup).x);\n    let j = i + 0;\n    return textureLoad(slice_lookup, vec2<i32>(j % w, j / w), 0).r;");
-    let wgsl = if extents.is_empty() { wgsl } else { with_body(&wgsl, "fn ng_fetch(", "let j = i + 0;\n    return textureLoad(volume, ng_voxel + vec3<i32>(0, 0, j * ng_depth), 0);") };
+    let wgsl = if extents.is_empty() { wgsl } else { with_body(&wgsl, "fn ng_fetch(", &format!("let j = i + 0;\n    return {decode}(textureLoad(volume, ng_voxel + vec3<i32>(0, 0, j * ng_depth), 0));")) };
     let n = uniforms(parsed, t, values, 0.0).len();
     let (sample, scalar, raw) = match t {
         DataType::Uint32 | DataType::Int32 | DataType::Uint64 => (VolumeSample::Uint, "u32", "ng_raw_u"),
+        DataType::Int8 | DataType::Uint16 | DataType::Int16 => (VolumeSample::Uint, "u32", "ng_raw_f"),
         _ => (VolumeSample::Float, "f32", "ng_raw_f"),
     };
     let wrapper = format!(
@@ -1418,7 +1422,7 @@ fn slice_color(value : vec4<{scalar}>, params : array<vec4<f32>, 4>) -> vec4<f32
     for (var i = 0; i < {n}; i++) {{
         ng_controls[i] = bitcast<f32>(textureLoad(slice_lookup, vec2<i32>(i % w, i / w), 0).r);
     }}
-    {raw} = value;
+    {raw} = {decode}(value);
     ng_emitted = vec4<f32>(0.0);
     ng_user_main();
     return ng_emitted;
@@ -1465,7 +1469,7 @@ fn slice_color_at(voxel : vec3<f32>, params : array<vec4<f32>, 4>) -> vec4<f32> 
         )
     };
     let texels = uniform_bits(parsed, t, values, 0.0).len();
-    Ok(CompiledShader { sample, wgsl: format!("{wgsl}{wrapper}{at}"), uniforms: n, texels })
+    Ok(CompiledShader { sample, wgsl: format!("{decoder}{wgsl}{wrapper}{at}"), uniforms: n, texels })
 }
 
 /// `wgsl` with the body of the function starting `head` (naga's

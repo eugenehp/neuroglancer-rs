@@ -336,6 +336,45 @@ fn visible_segment_sets_pick_the_alpha() {
     }
 }
 
+/// `segmentColors`: a stated colour replaces the hashed one (and the default
+/// colour) for its segment only, shown or not, at the alpha the visible set
+/// gives; the rest keep their hashed colours. Many stated colours spill past
+/// the visible IDs' row.
+#[test]
+fn stated_colors_replace_the_hashed_ones() {
+    let Some(gpu) = testing::context("ng-render stated colours") else { return };
+    let ids: Vec<u64> = vec![2, 3, 42, 1 << 40, 9];
+    let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut stated: Vec<(u64, [f32; 3])> = vec![(42, [205.0 / 255.0, 62.0 / 255.0, 78.0 / 255.0]), (1 << 40, [0.0, 1.0, 0.0]), (2, [1.0, 1.0, 1.0])];
+    stated.extend((5000..6500).map(|i| (i as u64, [0.5, 0.5, 0.5])));
+    for visible in [vec![], vec![42u64, 3]] {
+        let mut set = VisibleSet::new(&gpu.device);
+        set.set_with_colors(&gpu.device, &gpu.queue, &visible, &stated);
+        let display = SegmentationDisplay { not_selected_alpha: 0.25, ..Default::default() };
+        let rgba = draw(
+            &gpu,
+            segmentation::sample(),
+            segmentation::SEGMENTATION_WGSL,
+            segmentation::volume_format(DataType::Uint64),
+            segmentation::upload_bytes(DataType::Uint64, &bytes),
+            ids.len(),
+            display.slice_params(row(ids.len()), None, set.len()),
+            Some(&set),
+        );
+        let hash = SegmentColorHash::default();
+        for (i, &id) in ids.iter().enumerate() {
+            let got = &rgba[i * 4..i * 4 + 4];
+            let rgb = stated.iter().find(|c| c.0 == id).map_or_else(|| hash.compute(id), |c| c.1);
+            for c in 0..3 {
+                let want = (rgb[c] * 255.0).round() as i32;
+                assert!((got[c] as i32 - want).abs() <= 1, "id {id} visible {visible:?}: got {got:?}, want {rgb:?}");
+            }
+            let alpha = if visible.is_empty() || visible.contains(&id) { 0.5 } else { 0.25 };
+            assert!((got[3] as f32 - alpha * 255.0).abs() <= 1.0, "id {id}: alpha {got:?}, want {alpha}");
+        }
+    }
+}
+
 /// An annotation shader run over two annotations on the GPU: colours from
 /// a property, a size from another, a discard, the controls, and what the
 /// shader leaves unset at the render helpers' starting values.

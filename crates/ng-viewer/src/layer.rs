@@ -219,7 +219,7 @@ mod trim_tests {
                 base_voxel_offset: vec![0.0; 3],
                 compressed_segmentation_block_size: None,
             },
-            params: ChunkSourceParams::Nifti { url: String::new(), data: None },
+            params: ChunkSourceParams::Nifti { url: String::new(), data: None, offset: 0 },
             chunk_to_multiscale_transform: vec![],
             lower_clip_bound: clip.as_ref().map(|c| c.0.clone()),
             upper_clip_bound: clip.map(|c| c.1),

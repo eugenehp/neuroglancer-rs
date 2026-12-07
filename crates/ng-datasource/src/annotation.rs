@@ -5,7 +5,7 @@
 //! spatial index levels) and the multiple-annotation encoding the spatial
 //! index cells hold.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 use crate::precomputed::ShardingParameters;
@@ -30,14 +30,6 @@ impl AnnotationType {
             "POLYLINE" => Self::Polyline,
             _ => return None,
         })
-    }
-
-    /// How many `rank`-vectors the geometry holds (polylines: per point).
-    fn vectors(self) -> usize {
-        match self {
-            Self::Point | Self::Polyline => 1,
-            _ => 2,
-        }
     }
 }
 
@@ -96,14 +88,6 @@ impl PropertyType {
             Self::Uint8 | Self::Int8 => 1,
         }
     }
-
-    fn alignment(self) -> usize {
-        match self {
-            Self::Rgb | Self::Rgba | Self::Uint8 | Self::Int8 => 1,
-            Self::Uint16 | Self::Int16 => 2,
-            _ => 4,
-        }
-    }
 }
 
 /// A property (`id`, `type`, optional description).
@@ -134,6 +118,8 @@ pub struct SpatialLevel {
 /// `AnnotationMetadata`.
 #[derive(Debug, Clone)]
 pub struct AnnotationInfo {
+    /// The record codec's view of it (`precomputed::annotations`).
+    pub codec: precomputed::annotations::Info,
     pub annotation_type: AnnotationType,
     pub rank: usize,
     pub names: Vec<String>,
@@ -205,109 +191,45 @@ pub fn parse_info(dir: &ng_kvstore::KvStoreLocation, v: &Value) -> Result<Annota
         let limit = l.get("limit").and_then(Value::as_u64).filter(|&n| n > 0).context("limit")?;
         spatial.push(SpatialLevel { index: index_spec(dir, l)?, grid_shape, chunk_size, limit });
     }
-    Ok(AnnotationInfo { annotation_type, rank, names, units, scales, lower_bound, upper_bound, properties, relationships, by_id, spatial })
-}
-
-impl AnnotationInfo {
-    /// `getPropertyOffsets`: each property's byte offset after the
-    /// geometry (sorted by alignment, largest first), and the record's
-    /// padded size beyond the geometry.
-    fn property_layout(&self, geometry_bytes: usize) -> (Vec<usize>, usize) {
-        let mut order: Vec<usize> = (0..self.properties.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.properties[i].kind.alignment()));
-        let mut offsets = vec![0; self.properties.len()];
-        let mut offset = geometry_bytes;
-        for i in order {
-            let k = self.properties[i].kind;
-            offset += (k.alignment() - offset % k.alignment()) % k.alignment();
-            offsets[i] = offset;
-            offset += k.bytes();
-        }
-        offset += (4 - offset % 4) % 4;
-        (offsets, offset)
-    }
-}
-
-/// The multiple-annotation encoding (`parseAnnotations`): the count, each
-/// annotation's geometry and properties, then the ids.
-pub fn decode_annotations(info: &AnnotationInfo, bytes: &[u8]) -> Result<Vec<PrecomputedAnnotation>> {
-    ensure!(bytes.len() >= 8, "Expected at least 8 bytes");
-    let u32_at = |o: usize| -> Result<u32> { Ok(u32::from_le_bytes(bytes.get(o..o + 4).context("annotation data truncated")?.try_into().unwrap())) };
-    ensure!(u32_at(4)? == 0, "Annotation count too high");
-    let count = u32_at(0)? as usize;
-    let mut offset = 8;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (a, end) = decode_record(info, bytes, offset)?;
-        out.push(a);
-        offset = end;
-    }
-    for a in &mut out {
-        let b = bytes.get(offset..offset + 8).context("annotation ids truncated")?;
-        a.id = u64::from_le_bytes(b.try_into().unwrap());
-        offset += 8;
-    }
-    if offset != bytes.len() {
-        bail!("Expected {offset} bytes, but received: {} bytes", bytes.len());
-    }
-    Ok(out)
-}
-
-/// One annotation's geometry and properties at `offset` (its id unset);
-/// where the next begins.
-fn decode_record(info: &AnnotationInfo, bytes: &[u8], mut offset: usize) -> Result<(PrecomputedAnnotation, usize)> {
-    let u32_at = |o: usize| -> Result<u32> { Ok(u32::from_le_bytes(bytes.get(o..o + 4).context("annotation data truncated")?.try_into().unwrap())) };
-    let rank = info.rank;
-    let points = if info.annotation_type == AnnotationType::Polyline {
-        let n = (u32_at(offset)? & 0x7fff_ffff) as usize;
-        offset += 4;
-        n
-    } else {
-        info.annotation_type.vectors()
+    let codec = precomputed::annotations::Info {
+        kind: precomputed::annotations::Kind::parse(t).with_context(|| format!("Invalid enum value: {t:?}"))?,
+        names: names.clone(),
+        metres: scales.clone(),
+        lower_bound: lower_bound.clone(),
+        upper_bound: upper_bound.clone(),
+        properties: properties
+            .iter()
+            .map(|p| precomputed::annotations::Property { id: p.id.clone(), kind: precomputed::annotations::PropertyType::parse(p.kind.name()).expect("the same names") })
+            .collect(),
+        relationships: relationships.iter().map(|(id, _)| id.clone()).collect(),
+        spatial: vec![],
     };
-    let geometry_start = offset;
-    let mut vectors = Vec::with_capacity(points);
-    for _ in 0..points {
-        let v: Vec<f64> = (0..rank).map(|k| Ok(f32::from_le_bytes(bytes.get(offset + 4 * k..offset + 4 * k + 4).context("annotation data truncated")?.try_into().unwrap()) as f64)).collect::<Result<_>>()?;
-        offset += 4 * rank;
-        vectors.push(v);
-    }
-    let geometry_bytes = offset - geometry_start + if info.annotation_type == AnnotationType::Polyline { 4 } else { 0 };
-    let (offsets, size) = info.property_layout(geometry_bytes);
-    let record = geometry_start - if info.annotation_type == AnnotationType::Polyline { 4 } else { 0 };
-    let mut properties = Vec::with_capacity(info.properties.len());
-    for (p, &po) in info.properties.iter().zip(&offsets) {
-        let at = record + po;
-        let b = bytes.get(at..at + p.kind.bytes()).context("annotation data truncated")?;
-        properties.push(match p.kind {
-            PropertyType::Rgb => (b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16) as f64,
-            PropertyType::Rgba | PropertyType::Uint32 => u32::from_le_bytes(b.try_into().unwrap()) as f64,
-            PropertyType::Int32 => i32::from_le_bytes(b.try_into().unwrap()) as f64,
-            PropertyType::Float32 => f32::from_le_bytes(b.try_into().unwrap()) as f64,
-            PropertyType::Uint16 => u16::from_le_bytes(b.try_into().unwrap()) as f64,
-            PropertyType::Int16 => i16::from_le_bytes(b.try_into().unwrap()) as f64,
-            PropertyType::Uint8 => b[0] as f64,
-            PropertyType::Int8 => b[0] as i8 as f64,
-        });
-    }
-    Ok((PrecomputedAnnotation { id: 0, vectors, properties, related_segments: vec![] }, record + size))
+    Ok(AnnotationInfo { codec, annotation_type, rank, names, units, scales, lower_bound, upper_bound, properties, relationships, by_id, spatial })
 }
 
-/// The single-annotation encoding of `by_id` (`parseSingleAnnotation`):
-/// the record, then each relationship's segment count and IDs.
+/// An annotation from the codec's geometry (`rank` floats a vector) and
+/// property values.
+fn annotation(rank: usize, id: u64, geometry: &[f32], properties: Vec<f64>) -> PrecomputedAnnotation {
+    let vectors = geometry.chunks_exact(rank.max(1)).map(|v| v.iter().map(|&x| x as f64).collect()).collect();
+    PrecomputedAnnotation { id, vectors, properties, related_segments: vec![] }
+}
+
+/// The multiple-annotation encoding (`parseAnnotations`), through
+/// `precomputed::annotations::decode`.
+pub fn decode_annotations(info: &AnnotationInfo, bytes: &[u8]) -> Result<Vec<PrecomputedAnnotation>> {
+    let c = precomputed::annotations::decode(&info.codec, bytes)?;
+    let r = info.rank.max(1);
+    Ok((0..c.count)
+        .map(|i| annotation(info.rank, c.ids[i], &c.geometry[r * c.starts[i]..r * c.starts[i + 1]], c.properties.iter().map(|p| p[i]).collect()))
+        .collect())
+}
+
+/// The single-annotation encoding of `by_id` (`parseSingleAnnotation`),
+/// through `precomputed::annotations::decode_single`.
 pub fn decode_single(info: &AnnotationInfo, bytes: &[u8], id: u64) -> Result<PrecomputedAnnotation> {
-    let (mut a, mut offset) = decode_record(info, bytes, 0)?;
-    a.id = id;
-    for _ in &info.relationships {
-        let count = u32::from_le_bytes(bytes.get(offset..offset + 4).with_context(|| format!("Expected at least {} bytes, but received: {}", offset + 4, bytes.len()))?.try_into().unwrap()) as usize;
-        offset += 4;
-        let ids = bytes.get(offset..offset + 8 * count).with_context(|| format!("Expected at least {} bytes, but received: {}", offset + 8 * count, bytes.len()))?;
-        a.related_segments.push(ids.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect());
-        offset += 8 * count;
-    }
-    if offset != bytes.len() {
-        bail!("Expected {offset} bytes, but received: {}", bytes.len());
-    }
+    let s = precomputed::annotations::decode_single(&info.codec, bytes)?;
+    let mut a = annotation(info.rank, id, &s.geometry, s.properties);
+    a.related_segments = s.related;
     Ok(a)
 }
 

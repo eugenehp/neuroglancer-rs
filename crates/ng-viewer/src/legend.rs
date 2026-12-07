@@ -139,7 +139,7 @@ impl LegendJob {
         }
         let colors = {
             let data = self.buffer.slice(..).get_mapped_range().ok()?;
-            data[..self.width as usize * 4].chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+            data[..self.width as usize * 4].as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2], p[3]]).collect()
         };
         self.buffer.unmap();
         Some(colors)

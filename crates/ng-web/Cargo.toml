@@ -13,8 +13,14 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["compressed-segmentation"]
+# `neuroglancer`'s: segmentation decoded in the shader. (Its `http2` is for
+# native reads: a browser picks HTTP/2 itself.)
+compressed-segmentation = ["neuroglancer/compressed-segmentation"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-neuroglancer = { workspace = true, features = ["web"] }
+neuroglancer = { workspace = true, default-features = false, features = ["web"] }
 serde_json.workspace = true
 log.workspace = true
 wasm-bindgen.workspace = true

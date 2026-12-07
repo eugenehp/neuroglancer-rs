@@ -90,9 +90,9 @@ impl HashReadback {
     /// Takes the hashes in once read; whether they are now in use.
     pub fn poll(&self) -> bool {
         let Some(data) = self.0.read() else { return false };
-        let f: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        let points = f[..2 * SAMPLES].chunks_exact(2).map(|c| (c[0], c[1])).collect();
-        let points_3d = f[2 * SAMPLES..].chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let f: Vec<f32> = data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let points = f[..2 * SAMPLES].as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
+        let points_3d = f[2 * SAMPLES..].as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
         let _ = GPU_HASHES.set(GpuHashes { points, points_3d });
         true
     }

@@ -4,8 +4,7 @@
 //! and `u32` triangle indices; the vertex normals as neuroglancer computes
 //! and encodes them.
 
-use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use anyhow::Result;
 
 /// A mesh source (`MeshSource`): the directory holding the manifests and
 /// fragments, and the transform from its coordinates to the volume's model
@@ -48,7 +47,7 @@ impl MeshData {
         let n = self.positions.len() / 3;
         let step = n.div_ceil(max_points.max(1)).max(1);
         MeshData {
-            positions: self.positions.chunks_exact(3).step_by(step).flatten().copied().collect(),
+            positions: self.positions.as_chunks::<3>().0.iter().step_by(step).flatten().copied().collect(),
             indices: vec![],
             normals: vec![],
             fragments: self.fragments,
@@ -60,29 +59,14 @@ impl MeshData {
 
 /// The manifest's fragment keys (`decodeManifestChunk`).
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<String>> {
-    let v: Value = serde_json::from_slice(bytes).context("parsing mesh manifest")?;
-    let fragments = v.get("fragments").and_then(Value::as_array).context("Expected \"fragments\" array")?;
-    fragments.iter().map(|f| f.as_str().map(str::to_owned).context("Expected string fragment key")).collect()
+    Ok(precomputed::mesh::parse_manifest(bytes)?)
 }
 
-/// A fragment (`decodeTriangleVertexPositionsAndIndices`, little-endian):
-/// its positions and indices.
+/// A fragment (`decodeTriangleVertexPositionsAndIndices`): its positions
+/// and indices, flat.
 pub fn parse_fragment(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>)> {
-    if bytes.len() < 4 {
-        bail!("mesh fragment too short");
-    }
-    let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    let end = 4 + 12 * n;
-    if bytes.len() < end || !(bytes.len() - end).is_multiple_of(12) {
-        bail!("mesh fragment of {} bytes does not hold {n} vertices and whole triangles", bytes.len());
-    }
-    let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
-    let positions = f32s(&bytes[4..end]);
-    let indices: Vec<u32> = bytes[end..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    if indices.iter().any(|&i| i as usize >= n) {
-        bail!("mesh fragment index out of range");
-    }
-    Ok((positions, indices))
+    let f = precomputed::mesh::Fragment::from_bytes(bytes)?;
+    Ok((f.positions.concat(), f.triangles.concat()))
 }
 
 /// `computeVertexNormals`: each triangle's normalized `(v1 − v0) × (v2 − v1)`
@@ -90,7 +74,7 @@ pub fn parse_fragment(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>)> {
 /// hold them).
 pub fn vertex_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
     let mut normals = vec![0f32; positions.len()];
-    for t in indices.chunks_exact(3) {
+    for t in indices.as_chunks::<3>().0.iter() {
         let p = |i: u32| {
             let o = i as usize * 3;
             [positions[o], positions[o + 1], positions[o + 2]]
@@ -109,7 +93,7 @@ pub fn vertex_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
             }
         }
     }
-    for n in normals.chunks_exact_mut(3) {
+    for n in normals.as_chunks_mut::<3>().0.iter_mut() {
         let mut v = [n[0], n[1], n[2]];
         normalize(&mut v);
         n.copy_from_slice(&v);
@@ -138,7 +122,7 @@ fn snorm8(x: f64) -> i8 {
 pub fn encode_normals(normals: &[f32]) -> Vec<[i8; 2]> {
     let sign = |x: f64| if x < 0.0 { -1.0 } else { 1.0 };
     normals
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .map(|n| {
             let (x, y, z) = (n[0] as f64, n[1] as f64, n[2] as f64);
             let inv = 1.0 / (x.abs() + y.abs() + z.abs());

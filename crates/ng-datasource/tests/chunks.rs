@@ -17,7 +17,7 @@ fn here() -> PathBuf {
 #[test]
 fn compressed_segmentation_round_trips_neuroglancers_encoder() {
     let raw = std::fs::read(here().join("../../../neuroglancer/testdata/codec/compressed_segmentation/64x64x64-raw-uint64-segmentation.dat")).unwrap();
-    let all: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let all: Vec<u64> = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     let dir = here().join("tests/fixtures/compressed_segmentation");
     let index: Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
     for (name, case) in index.as_object().unwrap() {
@@ -57,20 +57,46 @@ fn compressed_segmentation_round_trips_neuroglancers_encoder() {
         // And the encoding's size, as neuroglancer's encoder made it.
         let bytes = ng_datasource::chunk::compressed_segmentation_encoded_bytes(&decoded, [size[0] as usize, size[1] as usize, size[2] as usize, channels as usize], [block[0] as usize, block[1] as usize, block[2] as usize], !uint32);
         assert_eq!(bytes, encoded.len(), "{name}: encoded size");
+        // Word for word what neuroglancer's encoder made.
+        let shape = [size[0] as usize, size[1] as usize, size[2] as usize, channels as usize];
+        let words = ng_datasource::chunk::encode_compressed_segmentation(&decoded, shape, [block[0] as usize, block[1] as usize, block[2] as usize], !uint32);
+        let want: Vec<u32> = encoded.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert!(words == want, "{name}: not neuroglancer's encoding");
+        // Every voxel, looked up one at a time as hover values and the
+        // shader do.
+        let cs = ng_datasource::chunk::CompressedSegmentation::new(words.clone(), [size[0], size[1], size[2], channels], [block[0], block[1], block[2]], !uint32).unwrap();
+        for i in 0..n * channels as usize {
+            let want = if uint32 {
+                u32::from_le_bytes(decoded[i * elem..i * elem + 4].try_into().unwrap()) as u64
+            } else {
+                u64::from_le_bytes(decoded[i * elem..i * elem + 8].try_into().unwrap())
+            };
+            let (x, y, z) = (i % size[0] as usize, i / size[0] as usize % size[1] as usize, i % n / (size[0] * size[1]) as usize);
+            assert_eq!(cs.value([x, y, z], i / n), Some(want), "{name}: voxel {i}");
+        }
+        // Damaged words are refused before anything reads them.
+        let mut bad = words.clone();
+        let last = bad.len() - 1;
+        bad[channels as usize] = (bad[channels as usize] & 0xff_ffff) | (3 << 24);
+        assert!(ng_datasource::chunk::CompressedSegmentation::new(bad, cs.size, cs.block, cs.uint64).is_err(), "{name}: bad bits");
+        let mut bad = words.clone();
+        bad[channels as usize + 1] = last as u32 + 1;
+        assert!(ng_datasource::chunk::CompressedSegmentation::new(bad, cs.size, cs.block, cs.uint64).is_err(), "{name}: values past the end");
+        assert!(ng_datasource::chunk::CompressedSegmentation::new(words[..channels as usize + 1].to_vec(), cs.size, cs.block, cs.uint64).is_err(), "{name}: cut short");
     }
 }
 
 /// Zarr chunks through the data source, assembled into whole arrays and
-/// compared with zarr-python's values (exg-zarr's fixtures, written by
+/// compared with zarr-python's values (zarr-codec's fixtures, written by
 /// zarr-python), for the arrays neuroglancer supports: plain, F order (a
 /// non-identity physical layout), and sharded with the index at either end.
 #[test]
 fn zarr_chunks_assemble_to_zarr_pythons_arrays() {
-    // exg's own fixtures, from a checkout of it beside this one: skipped
-    // without it (exg-zarr itself comes from crates.io).
-    let fixtures = here().join("../../../exg/crates/exg-zarr/tests/fixtures/codecs");
+    // zarr-codec's own fixtures, from its checkout beside this one: skipped
+    // without it.
+    let fixtures = here().join("../../../zarr-codec-rs/tests/fixtures/codecs");
     if !fixtures.join("golden.json").exists() {
-        eprintln!("skipped: no exg checkout at {}", fixtures.display());
+        eprintln!("skipped: no zarr-codec checkout at {}", fixtures.display());
         return;
     }
     let golden: Value = serde_json::from_slice(&std::fs::read(fixtures.join("golden.json")).unwrap()).unwrap();
@@ -228,6 +254,7 @@ fn sharded_precomputed_reads_tensorstores_volumes() {
                     let grid = [x, y, z, 0];
                     let chunk = block_on(read_chunk(scale, &grid[..spec.rank])).unwrap_or_else(|e| panic!("{name}: {e:#}"));
                     chunks += 1;
+                    let voxels = chunk.voxels();
                     let s = pad(chunk.size.iter().map(|&v| v as usize).collect(), 1);
                     let o = pad(chunk.origin.iter().map(|&v| v as usize).collect(), 0);
                     for c in 0..s[3] {
@@ -235,7 +262,7 @@ fn sharded_precomputed_reads_tensorstores_volumes() {
                             for j in 0..s[1] {
                                 let src = ((c * s[2] + k) * s[1] + j) * s[0];
                                 let dst = (((o[3] + c) * full[2] + o[2] + k) * full[1] + o[1] + j) * full[0] + o[0];
-                                got[dst * bytes..(dst + s[0]) * bytes].copy_from_slice(&chunk.data[src * bytes..(src + s[0]) * bytes]);
+                                got[dst * bytes..(dst + s[0]) * bytes].copy_from_slice(&voxels[src * bytes..(src + s[0]) * bytes]);
                             }
                         }
                     }
@@ -319,7 +346,7 @@ fn n5_blocks_read_back() {
                 for gz in 0..shape[2] {
                     let chunk = block_on(read_chunk(scale, &[gx, gy, gz])).unwrap_or_else(|e| panic!("s{s} {gx}/{gy}/{gz}: {e:#}"));
                     let (sx, sy) = (chunk.size[0] as u64, chunk.size[1] as u64);
-                    for (k, v) in chunk.data.chunks_exact(2).enumerate() {
+                    for (k, v) in chunk.data.as_chunks::<2>().0.iter().enumerate() {
                         let k = k as u64;
                         let (x, y, z) = (chunk.origin[0] as u64 + k % sx, chunk.origin[1] as u64 + k / sx % sy, chunk.origin[2] as u64 + k / (sx * sy));
                         assert_eq!(u16::from_le_bytes([v[0], v[1]]), base(x << s, y << s, z), "s{s} ({x}, {y}, {z})");

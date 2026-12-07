@@ -42,4 +42,6 @@ fn hemibrain_sharded_jpeg_chunks_decode() {
         eprintln!("chunk {grid:?}: size {:?}, {nonzero} of {numel} nonzero", chunk.size);
         assert!(nonzero > 0);
     }
+    // GCS speaks HTTP/2, and so do the reads natively now.
+    assert!(ng_kvstore::http2_responses() > 0, "GCS answered over HTTP/1.1 only");
 }

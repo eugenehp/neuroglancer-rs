@@ -127,7 +127,7 @@ impl Viewer {
         let (chunk, index) = self.locate(layer, &Self::layer_to_chunk(&state.layer), position)?;
         let l = &state.layer;
         if l.channels.is_empty() || !matches!(state.kind, LayerKind::Image { .. }) {
-            return Some(l.data_type.read(&chunk.data, index).to_string());
+            return Some(chunk.read(l.data_type, index).to_string());
         }
         // Every channel's value (`getChannelSpace` order), joined.
         let count: u32 = l.channels.iter().map(|c| c.extent).product();
@@ -143,7 +143,7 @@ impl Viewer {
                         v
                     })
                     .collect();
-                channel_offset(l, &chunk, &coords).map_or(String::new(), |o| l.data_type.read(&chunk.data, index + o).to_string())
+                channel_offset(l, &chunk, &coords).map_or(String::new(), |o| chunk.read(l.data_type, index + o).to_string())
             })
             .collect();
         Some(values.join(","))
@@ -225,7 +225,7 @@ impl Viewer {
                                 index += p[k] as usize * strides[*d];
                             }
                         }
-                        let value = t.read(&chunk.data, index).as_f64();
+                        let value = chunk.read(t, index).as_f64();
                         counts[histogram::bin((value - w[0]) / (w[1] - w[0]))] += 1;
                         samples.push(value);
                     }
@@ -243,7 +243,7 @@ impl Viewer {
                     // Pixels no chunk was drawn on (depth 1) are skipped.
                     let Some((chunk, index)) = self.locate(li, &l2c, &global) else { continue };
                     let Some(offset) = channel_offset(&state.layer, &chunk, &channel) else { continue };
-                    let value = t.read(&chunk.data, index + offset).as_f64();
+                    let value = chunk.read(t, index + offset).as_f64();
                     counts[histogram::bin((value - w[0]) / (w[1] - w[0]))] += 1;
                     samples.push(value);
                 }

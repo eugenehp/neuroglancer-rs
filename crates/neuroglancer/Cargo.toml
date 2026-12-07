@@ -11,7 +11,17 @@ homepage.workspace = true
 publish.workspace = true
 
 [features]
-default = []
+default = ["http2", "compressed-segmentation"]
+# Native reads over HTTP/2 where the server offers it (ng-kvstore's
+# `http2`); without it, HTTP/1.1 only, and no hyper or reqwest to build.
+http2 = ["ng-kvstore/http2"]
+# https's cryptography in pure Rust on every target (RustCrypto's), for those
+# graviola's (the default) does not cover
+tls-rustcrypto = ["ng-kvstore/tls-rustcrypto"]
+# Segmentation kept as compressed segmentation and decoded by the shader, as
+# neuroglancer does: a fifth to a twentieth of the upload and GPU memory.
+# Without it, decoded on load and uploaded whole.
+compressed-segmentation = ["ng-viewer/compressed-segmentation", "ng-datasource/compressed-segmentation"]
 # `neuroglancer::winit`: a desktop window around the engine.
 winit = ["dep:winit", "dep:pollster"]
 # `neuroglancer::web` (wasm32): a page's canvas around the engine.
@@ -25,7 +35,7 @@ ng-datasource.workspace = true
 ng-render.workspace = true
 ng-viewer.workspace = true
 ng-ui.workspace = true
-threers = { workspace = true, features = ["ui"] }
+threers = { workspace = true, features = ["render", "ui"] }
 wgpu.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -36,7 +46,7 @@ pollster = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `webgl`: wgpu's WebGL2 backend for browsers without WebGPU.
-threers = { workspace = true, features = ["ui", "webgl"] }
+threers = { workspace = true, features = ["render", "ui", "webgl"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 futures.workspace = true

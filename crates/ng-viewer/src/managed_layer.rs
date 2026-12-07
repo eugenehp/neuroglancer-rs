@@ -19,6 +19,9 @@ pub(crate) struct LayerState {
     pub(crate) layer: VolumeLayer,
     pub(crate) kind: LayerKind,
     pub(crate) pipelines: LayerPipelines,
+    /// Segmentation: the pipelines for chunks kept as compressed
+    /// segmentation, which their shader decodes.
+    pub(crate) compressed_pipelines: Option<LayerPipelines>,
     pub(crate) textures: HashMap<TextureKey, ChunkTexture>,
     /// Segmentation: the visible segments (`visibleSegments`), and the set's
     /// generation the textures' bindings were made with.
@@ -581,15 +584,30 @@ impl ManagedLayer {
 
     /// The data-bounds boxes (`makeDataBoundsBoundingBoxAnnotationSet`) of
     /// loaded sources, where that subsource is on: by default, unless the
-    /// source spec turns default subsources or `bounds` off.
+    /// source spec turns default subsources or `bounds` off. What is drawn
+    /// and listed as the layer's default annotations; for where the data is,
+    /// whether or not its box is drawn, [`data_extent`](Self::data_extent).
     pub fn data_bounds(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        self.bounds_boxes(true)
+    }
+
+    /// Each loaded source's data extent (its `DataBounds` subsource), on or
+    /// off: the subsource's switch says only whether the box is drawn, and a
+    /// state that turns default subsources off (`enableDefaultSubsources:
+    /// false`, LINC's MRI – X-ray state) still has data there — an embedder
+    /// fitting a view or ranging a slider to the data needs it either way.
+    pub fn data_extent(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        self.bounds_boxes(false)
+    }
+
+    fn bounds_boxes(&self, enabled_only: bool) -> Vec<(Vec<f64>, Vec<f64>)> {
         let mut out = vec![];
         for slot in &self.sources {
             let SourceLoad::Loaded(l) = &slot.load else { continue };
             for entry in &l.source.subsources {
                 if let ng_datasource::model::Subsource::DataBounds { lower, upper } = &entry.subsource {
                     let enabled = slot.spec.subsources.get(&entry.id).copied().unwrap_or(entry.default && slot.spec.enable_default_subsources);
-                    if enabled {
+                    if enabled || !enabled_only {
                         out.push((lower.clone(), upper.clone()));
                     }
                 }
@@ -877,11 +895,27 @@ impl ManagedLayer {
         self.data_bounds().iter().map(|(lo, hi)| (self.model_to_global(lo, global_rank), self.model_to_global(hi, global_rank))).collect()
     }
 
+    /// [`data_extent`](Self::data_extent) in global coordinates (its two
+    /// corners mapped, as `data_bounds_global`).
+    pub fn data_extent_global(&self, global_rank: usize) -> Vec<(Vec<f64>, Vec<f64>)> {
+        self.data_extent().iter().map(|(lo, hi)| (self.model_to_global(lo, global_rank), self.model_to_global(hi, global_rank))).collect()
+    }
+
     /// Each data box's eight corners (its first three model dimensions) in
     /// global coordinates: the box as it stands, turned with the layer's
     /// transform — `data_bounds_global` maps only two of them.
     pub fn data_box_corners_global(&self, global_rank: usize) -> Vec<Vec<Vec<f64>>> {
-        self.data_bounds()
+        self.corners_global(&self.data_bounds(), global_rank)
+    }
+
+    /// [`data_extent`](Self::data_extent)'s boxes' eight corners in global
+    /// coordinates (as `data_box_corners_global`).
+    pub fn data_extent_corners_global(&self, global_rank: usize) -> Vec<Vec<Vec<f64>>> {
+        self.corners_global(&self.data_extent(), global_rank)
+    }
+
+    fn corners_global(&self, boxes: &[(Vec<f64>, Vec<f64>)], global_rank: usize) -> Vec<Vec<Vec<f64>>> {
+        boxes
             .iter()
             .map(|(lo, hi)| {
                 (0..8)

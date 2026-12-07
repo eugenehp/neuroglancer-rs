@@ -1,0 +1,4 @@
+# WebAssembly SIMD: in every browser with WebGPU, and in Chrome 91, Firefox 89
+# and Safari 16.4 on. A browser without it cannot load the module at all.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

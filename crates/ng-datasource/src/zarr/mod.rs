@@ -1,6 +1,6 @@
 //! Zarr v2/v3 arrays and OME-NGFF multiscales. Port of
 //! `src/datasource/zarr/frontend.ts` and `metadata/parse.ts`, with the codec
-//! work done by `exg_zarr::codec`.
+//! work done by `zarr_codec`.
 //!
 //! neuroglancer is stricter than the Zarr spec in places, and this follows it:
 //! only its eight data types (no bool, int64, float16 or float64), only the
@@ -12,7 +12,7 @@ pub mod ome;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use exg_zarr::codec::{ArrayMetadata, ArrayToBytes, CodecChain, DataType as ZarrType};
+use zarr_codec::{ArrayMetadata, ArrayToBytes, CodecChain, DataType as ZarrType};
 use ng_core::coordinate_space::{BoundingBox, TransformedBoundingBox};
 use ng_core::si_units::{all_si_prefixes, exp10};
 use ng_core::{matrix, CoordinateSpace, DataType};
@@ -24,7 +24,7 @@ use crate::model::{
 };
 
 /// A Zarr array as neuroglancer sees it (`ArrayMetadata` in
-/// `metadata/index.ts`), over exg's codec model.
+/// `metadata/index.ts`), over zarr-codec's codec model.
 #[derive(Debug, Clone)]
 pub struct ZarrArray {
     pub codec: ArrayMetadata,
@@ -36,6 +36,18 @@ pub struct ZarrArray {
     pub physical_to_logical: Vec<usize>,
     /// The unit neuroglancer reads: the chunk, or the sub-chunk of a shard.
     pub read_chunk_shape: Vec<usize>,
+    /// What `codec` was parsed from, to send to a decode worker.
+    pub source: Arc<CodecSource>,
+}
+
+/// An array's metadata as stored.
+#[derive(Debug)]
+pub struct CodecSource {
+    pub v3: bool,
+    /// `zarr.json` or `.zarray`.
+    pub meta: Vec<u8>,
+    /// `.zattrs`, if any.
+    pub attrs: Vec<u8>,
 }
 
 /// A Zarr node: an array, or a group with its attributes.
@@ -121,7 +133,7 @@ fn optional_strings(v: Option<&Value>, rank: usize, what: &str) -> Result<Vec<Op
 }
 
 impl ZarrArray {
-    fn from_codec(codec: ArrayMetadata, raw: &Value, attrs: &Map<String, Value>) -> Result<Self> {
+    fn from_codec(codec: ArrayMetadata, raw: &Value, attrs: &Map<String, Value>, source: CodecSource) -> Result<Self> {
         let data_type = data_type(codec.data_type)?;
         let rank = codec.rank();
         match raw.get("fill_value") {
@@ -147,6 +159,7 @@ impl ZarrArray {
             dimension_units,
             physical_to_logical,
             read_chunk_shape,
+            source: Arc::new(source),
         })
     }
 
@@ -164,7 +177,8 @@ pub fn parse_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<ZarrArray> {
     let raw: Value = serde_json::from_slice(zarray).context("parsing .zarray")?;
     let codec = ArrayMetadata::from_v2(zarray, zattrs).context("Error parsing zarr v2 metadata")?;
     let attrs = codec.attributes.clone();
-    ZarrArray::from_codec(codec, &raw, &attrs).context("Error parsing zarr v2 metadata")
+    let source = CodecSource { v3: false, meta: zarray.to_vec(), attrs: zattrs.unwrap_or_default().to_vec() };
+    ZarrArray::from_codec(codec, &raw, &attrs, source).context("Error parsing zarr v2 metadata")
 }
 
 /// `parseV3Metadata` (`zarr.json`): an array or a group.
@@ -175,7 +189,8 @@ pub fn parse_v3(zarr_json: &[u8]) -> Result<Node> {
         return Ok(Node::Group(attrs));
     }
     let codec = ArrayMetadata::from_v3(zarr_json).context("Error parsing zarr v3 metadata")?;
-    Ok(Node::Array(Box::new(ZarrArray::from_codec(codec, &raw, &attrs).context("Error parsing zarr v3 metadata")?)))
+    let source = CodecSource { v3: true, meta: zarr_json.to_vec(), attrs: vec![] };
+    Ok(Node::Array(Box::new(ZarrArray::from_codec(codec, &raw, &attrs, source).context("Error parsing zarr v3 metadata")?)))
 }
 
 /// `UNITS` in `metadata/parse.ts`: `(unit, scale)`.
